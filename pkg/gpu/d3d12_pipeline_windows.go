@@ -584,6 +584,33 @@ func CompileHostPSOWithBlend(vsHLSL, vsEntry, psHLSL, psEntry string, inputElems
 	return h.CompileGraphicsPSOWithBlend(vsHLSL, vsEntry, psHLSL, psEntry, inputElems, blend)
 }
 
+// CreateHostComputePSOFromDXIL crée un Compute PSO D3D12 directement depuis notre bytecode DXIL SM 6.6 pur Go.
+func CreateHostComputePSOFromDXIL(csBC []byte) (uintptr, error) {
+	hostMu.Lock()
+	h := hostInstance
+	hostMu.Unlock()
+	if h == nil || h.Device == 0 || h.ComputeRootSig == 0 {
+		return 0, fmt.Errorf("HostD3D12 Compute inactif")
+	}
+	if len(csBC) == 0 {
+		return 0, fmt.Errorf("bytecode CS DXIL vide")
+	}
+	desc := d3d12ComputePSODesc{
+		RootSignature: h.ComputeRootSig,
+		CS:            d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&csBC[0])), Len: uintptr(len(csBC))},
+	}
+	var pso uintptr
+	psoCreateMu.Lock()
+	hr := comCall(h.Device, 11, uintptr(unsafe.Pointer(&desc)), uintptr(unsafe.Pointer(&guidID3D12PipelineState[0])), uintptr(unsafe.Pointer(&pso)))
+	psoCreateMu.Unlock()
+	runtime.KeepAlive(csBC)
+	runtime.KeepAlive(&desc)
+	if int32(hr) < 0 || pso == 0 {
+		return 0, fmt.Errorf("CreateComputePipelineState(DXIL) échoué (0x%08X)", uint32(hr))
+	}
+	return pso, nil
+}
+
 // CreateHostPSOFromDXIL crée un ID3D12PipelineState matériel directement depuis nos bytecodes DXIL SM 6.6 pur Go,
 // sans jamais appeler FXC (d3dcompiler_47.dll) ni DXC (dxcompiler.dll).
 func CreateHostPSOFromDXIL(vsBC, psBC []byte, inputElems []HostInputElement, blend *HostBlendState) (uintptr, error) {
@@ -687,8 +714,8 @@ func (h *HostD3D12) initReplayPipeline() {
 	}
 	h.ReplayRootSig = rootSig
 
-	// Heap SRV shader-visible (2048 descripteurs : slot 0 = null-descriptor par défaut, slots 1..2047 = textures 2D & RT hôtes)
-	srvHeapDesc := d3d12DescriptorHeapDesc{Type: 0 /* CBV_SRV_UAV */, NumDescriptors: 2048, Flags: 1 /* SHADER_VISIBLE */}
+	// Heap SRV shader-visible (65 536 descripteurs SM 6.6 Bindless : slot 0 = null-descriptor par défaut)
+	srvHeapDesc := d3d12DescriptorHeapDesc{Type: 0 /* CBV_SRV_UAV */, NumDescriptors: 65536, Flags: 1 /* SHADER_VISIBLE */}
 	if int32(comCall(h.Device, 14, uintptr(unsafe.Pointer(&srvHeapDesc)), uintptr(unsafe.Pointer(&guidID3D12DescriptorHeap[0])), uintptr(unsafe.Pointer(&h.SRVHeap)))) >= 0 && h.SRVHeap != 0 {
 		var cpuStart, gpuStart uintptr
 		retCPU := comCall(h.SRVHeap, 9, uintptr(unsafe.Pointer(&cpuStart)))  // GetCPUDescriptorHandleForHeapStart
@@ -823,9 +850,18 @@ func (h *HostD3D12) initComputePipeline() {
 	rsDesc := d3d12RootSignatureDesc{
 		NumParameters: 2,
 		Parameters:    uintptr(unsafe.Pointer(&params[0])),
+		Flags:         0x400 | 0x800, // SM 6.6 Bindless ResourceDescriptorHeap + SamplerDescriptorHeap
 	}
 	var rsBlob, errBlob uintptr
 	hr, _, _ := procD3D12SerializeRootSig.Call(uintptr(unsafe.Pointer(&rsDesc)), 1, uintptr(unsafe.Pointer(&rsBlob)), uintptr(unsafe.Pointer(&errBlob)))
+	if int32(hr) < 0 || rsBlob == 0 {
+		if errBlob != 0 {
+			_ = comCall(errBlob, 2)
+			errBlob = 0
+		}
+		rsDesc.Flags = 0
+		hr, _, _ = procD3D12SerializeRootSig.Call(uintptr(unsafe.Pointer(&rsDesc)), 1, uintptr(unsafe.Pointer(&rsBlob)), uintptr(unsafe.Pointer(&errBlob)))
+	}
 	if errBlob != 0 {
 		_ = comCall(errBlob, 2)
 	}
@@ -941,7 +977,7 @@ func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 		}
 		return e.srvGPU
 	}
-	if h.NextSRVSlot >= 2048 {
+	if h.NextSRVSlot >= 65536 {
 		return h.SRVGPUStart
 	}
 	bw := (tx.Width + block - 1) / block
@@ -1023,7 +1059,7 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
 	if e, ok := h.RTCache[guestVA]; ok {
 		return e
 	}
-	if h.NextRTVSlot >= 256 || h.NextSRVSlot >= 2048 {
+	if h.NextRTVSlot >= 256 || h.NextSRVSlot >= 65536 {
 		return nil
 	}
 	heapProps := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}

@@ -94,6 +94,22 @@ const (
 	BinXor  Bin = 12
 )
 
+// Rmw représente une opération atomique LLVM 3.7 (`atomicrmw`).
+type Rmw uint64
+
+const (
+	RmwXchg Rmw = 0
+	RmwAdd  Rmw = 1
+	RmwSub  Rmw = 2
+	RmwAnd  Rmw = 3
+	RmwOr   Rmw = 5
+	RmwXor  Rmw = 6
+	RmwMax  Rmw = 7
+	RmwMin  Rmw = 8
+	RmwUMax Rmw = 9
+	RmwUMin Rmw = 10
+)
+
 // Cast représente une conversion LLVM 3.7.
 type Cast uint64
 
@@ -169,6 +185,8 @@ const (
 	opGep
 	opLoad
 	opStore
+	opAtomicRmw
+	opCmpXchg
 )
 
 type phiIncoming struct {
@@ -180,6 +198,7 @@ type instDef struct {
 	ty       Ty
 	kind     opKind
 	bin      Bin
+	rmw      Rmw
 	castOp   Cast
 	pred     uint8
 	a, b, c  V
@@ -417,6 +436,37 @@ func (m *Module) SetPhi(phi V, incoming []phiIncoming) {
 	m.insts[phi.ID].incoming = append([]phiIncoming(nil), incoming...)
 }
 
+// Global déclare une variable globale (ex: mémoire partagée LDS en address space 3).
+func (m *Module) Global(name string, ty Ty, space uint32) V {
+	id := uint32(len(m.globals))
+	ptrTy := m.Ptr(ty, space)
+	m.globals = append(m.globals, globalVar{name: name, ty: ty, ptr: ptrTy, space: space})
+	return V{Kind: VGlobal, ID: id}
+}
+
+func (m *Module) Gep(b int, pointeeTy Ty, ptr V, indices ...V) V {
+	// Type résultat : pointeur vers l'élément final (si pointeeTy est un Array, vers son élément)
+	resElem := pointeeTy
+	if len(indices) >= 2 && m.types[pointeeTy].kind == tyArray {
+		resElem = m.types[pointeeTy].point
+	}
+	space := m.types[m.ValueType(ptr)].space
+	return m.pushInst(b, instDef{ty: m.Ptr(resElem, space), kind: opGep, gepTy: pointeeTy, a: ptr, args: append([]V(nil), indices...)})
+}
+
+func (m *Module) Load(b int, ptr V) V {
+	elemTy := m.types[m.ValueType(ptr)].point
+	return m.pushInst(b, instDef{ty: elemTy, kind: opLoad, a: ptr})
+}
+
+func (m *Module) Store(b int, ptr, val V) {
+	m.pushInst(b, instDef{ty: m.Void(), kind: opStore, a: ptr, b: val})
+}
+
+func (m *Module) AtomicRmw(b int, op Rmw, ptr, val V) V {
+	return m.pushInst(b, instDef{ty: m.ValueType(val), kind: opAtomicRmw, rmw: op, a: ptr, b: val})
+}
+
 func (m *Module) MDStr(s string) Md {
 	if id, ok := m.strMDKey[s]; ok {
 		return id
@@ -608,7 +658,77 @@ func (m *Module) Write() []byte {
 	}
 	w.exit()
 
-	// Attribution des IDs absolus aux instructions en ordre de layout
+	// Élimination du code mort (DCE) par liste de travail : ne conserve que les instructions
+	// ayant un effet de bord (Store, Atomic, Call non ReadNone/ReadOnly, CondBr) et leurs dépendances.
+	live := make([]bool, len(m.insts))
+	work := make([]uint32, 0, len(m.insts)/4+16)
+	markLive := func(id uint32) {
+		if !live[id] {
+			live[id] = true
+			work = append(work, id)
+		}
+	}
+	isRooted := func(id uint32) bool {
+		inst := &m.insts[id]
+		switch inst.kind {
+		case opStore, opAtomicRmw, opCmpXchg:
+			return true
+		case opCall:
+			a := m.funcs[inst.funcID].attr
+			return a != AttrReadNone && a != AttrReadOnly
+		default:
+			return false
+		}
+	}
+	for _, bIdx := range layout {
+		blk := &m.blocks[bIdx]
+		for _, id := range blk.body {
+			if isRooted(id) {
+				markLive(id)
+			}
+		}
+		if blk.term.Kind == TermCondBr && blk.term.Cond.Kind == VInst {
+			markLive(blk.term.Cond.ID)
+		}
+	}
+	for len(work) > 0 {
+		id := work[len(work)-1]
+		work = work[:len(work)-1]
+		inst := &m.insts[id]
+		markVal := func(v V) {
+			if v.Kind == VInst {
+				markLive(v.ID)
+			}
+		}
+		switch inst.kind {
+		case opBin, opCmp, opStore, opAtomicRmw:
+			markVal(inst.a)
+			markVal(inst.b)
+		case opCast, opExtract, opLoad:
+			markVal(inst.a)
+		case opSelect, opCmpXchg:
+			markVal(inst.a)
+			markVal(inst.b)
+			markVal(inst.c)
+		case opCall:
+			for _, a := range inst.args {
+				markVal(a)
+			}
+		case opGep:
+			markVal(inst.a)
+			for _, a := range inst.args {
+				markVal(a)
+			}
+		case opPhi:
+			for _, inc := range inst.incoming {
+				if visited[inc.block] {
+					markVal(inc.val)
+				}
+			}
+		}
+	}
+
+	// Attribution des IDs absolus aux instructions vivantes en ordre de layout
 	baseID := gCount + fCount + uint32(len(m.consts))
 	instIDs := make([]uint32, len(m.insts))
 	for i := range instIDs {
@@ -618,13 +738,13 @@ func (m *Module) Write() []byte {
 	for _, bIdx := range layout {
 		blk := &m.blocks[bIdx]
 		for _, id := range blk.phis {
-			if !m.isVoid(m.insts[id].ty) {
+			if live[id] && !m.isVoid(m.insts[id].ty) {
 				instIDs[id] = nextID
 				nextID++
 			}
 		}
 		for _, id := range blk.body {
-			if !m.isVoid(m.insts[id].ty) {
+			if live[id] && !m.isVoid(m.insts[id].ty) {
 				instIDs[id] = nextID
 				nextID++
 			}
@@ -746,6 +866,10 @@ func (m *Module) Write() []byte {
 			w.record(20, []uint64{rel(inst.a), uint64(inst.ty), 3, 0})
 		case opStore:
 			w.record(44, []uint64{rel(inst.a), rel(inst.b), 3, 0})
+		case opAtomicRmw:
+			w.record(38, []uint64{rel(inst.a), rel(inst.b), uint64(inst.rmw), 0, 6, 1})
+		case opCmpXchg:
+			w.record(46, []uint64{rel(inst.a), rel(inst.b), rel(inst.c), 0, 6, 1, 6, 0})
 		}
 		if !m.isVoid(inst.ty) {
 			curInstID++
@@ -754,10 +878,14 @@ func (m *Module) Write() []byte {
 	for _, bIdx := range layout {
 		blk := &m.blocks[bIdx]
 		for _, id := range blk.phis {
-			emitInst(id)
+			if live[id] {
+				emitInst(id)
+			}
 		}
 		for _, id := range blk.body {
-			emitInst(id)
+			if live[id] {
+				emitInst(id)
+			}
 		}
 		switch blk.term.Kind {
 		case TermRet:

@@ -56,9 +56,10 @@ type ShaderTypes struct {
 }
 
 type rootResBinding struct {
-	slot   uint32
-	space  uint32
-	handle V
+	slot     uint32
+	space    uint32
+	isTex2D  bool
+	handle   V
 }
 
 // Shader construit un shader DXIL SM 6.6 complet (VS, PS, CS, MS ou GS).
@@ -198,7 +199,7 @@ func (s *Shader) DeclareRootCBV(b int, slot, space uint32) V {
 // DeclareRootRawSRV déclare un ByteAddressBuffer SRV racine (t<slot>, space=<space>).
 func (s *Shader) DeclareRootRawSRV(b int, slot, space uint32) V {
 	for _, r := range s.RootSRVs {
-		if r.slot == slot && r.space == space {
+		if r.slot == slot && r.space == space && !r.isTex2D {
 			return r.handle
 		}
 	}
@@ -206,6 +207,26 @@ func (s *Shader) DeclareRootRawSRV(b int, slot, space uint32) V {
 	h := s.CreateHandleFromBinding(b, slot, space, 0, 11, 0)
 	s.RootSRVs = append(s.RootSRVs, rootResBinding{slot: slot, space: space, handle: h})
 	return h
+}
+
+// DeclareTexture2DSRV déclare une Texture2D<float4> classique en (t<slot>, space=<space>).
+func (s *Shader) DeclareTexture2DSRV(b int, slot, space uint32) V {
+	for _, r := range s.RootSRVs {
+		if r.slot == slot && r.space == space && r.isTex2D {
+			return r.handle
+		}
+	}
+	h := s.CreateHandleFromBinding(b, slot, space, 0, 2, 9) // Texture2D (2), F32 (9)
+	s.RootSRVs = append(s.RootSRVs, rootResBinding{slot: slot, space: space, isTex2D: true, handle: h})
+	return h
+}
+
+// DeclareStaticSampler déclare un SamplerState en (s<slot>, space=0).
+func (s *Shader) DeclareStaticSampler(b int, slot uint32) V {
+	if slot+1 > s.Samplers {
+		s.Samplers = slot + 1
+	}
+	return s.CreateHandleFromBinding(b, slot, SamplerSpace, 3, 14, 0)
 }
 
 // DeclareRootRawUAV déclare un RWByteAddressBuffer UAV racine (u<slot>, space=<space>).
@@ -309,6 +330,79 @@ func (s *Shader) SampleF32(b int, texHandle, smpHandle, u, v V) [4]V {
 	}
 }
 
+// SampleLevelF32 échantillonne une Texture2D à un niveau de mip explicite (dx.op.sampleLevel.f32, op=62).
+func (s *Shader) SampleLevelF32(b int, texHandle, smpHandle, u, v, lod V) [4]V {
+	fu := s.M.Undef(s.T.F32)
+	iu := s.M.Undef(s.T.I32)
+	ret := s.Op(b, "sampleLevel.f32", AttrReadOnly, s.T.ResRetF, 62,
+		texHandle, smpHandle, u, v, fu, fu, iu, iu, iu, lod)
+	return [4]V{
+		s.M.Extract(b, ret, 0),
+		s.M.Extract(b, ret, 1),
+		s.M.Extract(b, ret, 2),
+		s.M.Extract(b, ret, 3),
+	}
+}
+
+// TextureLoadF32 lit un texel 2D sans filtrage (dx.op.textureLoad.f32, op=66).
+func (s *Shader) TextureLoadF32(b int, texHandle, mip, x, y V) [4]V {
+	iu := s.M.Undef(s.T.I32)
+	ret := s.Op(b, "textureLoad.f32", AttrReadOnly, s.T.ResRetF, 66,
+		texHandle, mip, x, y, iu, iu, iu, iu)
+	return [4]V{
+		s.M.Extract(b, ret, 0),
+		s.M.Extract(b, ret, 1),
+		s.M.Extract(b, ret, 2),
+		s.M.Extract(b, ret, 3),
+	}
+}
+
+// TextureStoreF32 écrit un texel 2D dans une RWTexture2D UAV (dx.op.textureStore.f32, op=67).
+func (s *Shader) TextureStoreF32(b int, uavHandle, x, y, r, g, bl, a V, mask uint8) {
+	iu := s.M.Undef(s.T.I32)
+	s.Op(b, "textureStore.f32", AttrNoUnwind, s.T.Void, 67,
+		uavHandle, x, y, iu, r, g, bl, a, s.M.I8(mask))
+}
+
+// BufferLoadF32 lit 4 floats depuis un Buffer typé / structuré (dx.op.bufferLoad.f32, op=68).
+func (s *Shader) BufferLoadF32(b int, handle, index, offset V) [4]V {
+	ret := s.Op(b, "bufferLoad.f32", AttrReadOnly, s.T.ResRetF, 68, handle, index, offset)
+	return [4]V{
+		s.M.Extract(b, ret, 0),
+		s.M.Extract(b, ret, 1),
+		s.M.Extract(b, ret, 2),
+		s.M.Extract(b, ret, 3),
+	}
+}
+
+// WaveReadLaneFirst lit la valeur de la première lane active de la wave (dx.op.waveReadLaneFirst.i32, op=118).
+func (s *Shader) WaveReadLaneFirst(b int, val V) V {
+	s.Flags |= FlagWaveOps
+	return s.Op(b, "waveReadLaneFirst.i32", AttrReadNone, s.T.I32, 118, val)
+}
+
+// SetMeshOutputCounts déclare le nombre de sommets et primitives d'un Mesh Shader (op=168).
+func (s *Shader) SetMeshOutputCounts(b int, numVerts, numPrims V) {
+	s.Op(b, "setMeshOutputCounts", AttrNoUnwind, s.T.Void, 168, numVerts, numPrims)
+}
+
+// EmitIndices émet les 3 indices d'un triangle dans un Mesh Shader (op=169).
+func (s *Shader) EmitIndices(b int, primIdx, v0, v1, v2 V) {
+	s.Op(b, "emitIndices", AttrNoUnwind, s.T.Void, 169, primIdx, v0, v1, v2)
+}
+
+// StoreVertexOutput écrit une composante float32 d'un sommet dans un Mesh Shader (op=171).
+func (s *Shader) StoreVertexOutput(b int, sigID uint32, row V, col uint8, val, vtxIdx V) {
+	s.Op(b, "storeVertexOutput.f32", AttrNoUnwind, s.T.Void, 171,
+		s.M.I32(sigID), row, s.M.I8(col), val, vtxIdx)
+}
+
+// DeclareLDS alloue un tableau de `dwords` uint32 en mémoire partagée de groupe (addrspace 3).
+func (s *Shader) DeclareLDS(name string, dwords uint32) (V, Ty) {
+	arrTy := s.M.Array(dwords, s.T.I32)
+	return s.M.Global(name, arrTy, 3), arrTy
+}
+
 // Finish finalise les métadonnées DXIL SM 6.6, écrit le bitcode LLVM 3.7 et renvoie
 // un conteneur DXBC complet et signé prêt pour D3D12.
 func (s *Shader) Finish() []byte {
@@ -340,16 +434,29 @@ func (s *Shader) Finish() []byte {
 			cbvsMD = MDRef(s.M.MDNode(list))
 		}
 		if len(s.RootSRVs) > 0 {
-			srvTy := s.M.NamedStruct("struct.ByteAddressBuffer", []Ty{s.T.I32})
-			srvUndef := MDRef(s.M.MDValue(s.M.Undef(s.M.Ptr(srvTy, 0))))
+			rawTy := s.M.NamedStruct("struct.ByteAddressBuffer", []Ty{s.T.I32})
+			rawUndef := MDRef(s.M.MDValue(s.M.Undef(s.M.Ptr(rawTy, 0))))
+			texTy := s.M.NamedStruct("class.Texture2D", []Ty{s.T.F32})
+			texUndef := MDRef(s.M.MDValue(s.M.Undef(s.M.Ptr(texTy, 0))))
 			var list []*Md
 			for i, r := range s.RootSRVs {
-				node := s.M.MDNode([]*Md{
-					i32MD(uint32(i)), srvUndef, emptyStr,
-					i32MD(r.space), i32MD(r.slot), i32MD(1), i32MD(11), i32MD(0), nil,
-				})
-				list = append(list, MDRef(node))
-				bindings = append(bindings, Binding{Kind: 4, Space: r.space, Register: r.slot, DXILKind: 11})
+				if r.isTex2D {
+					// DXIL SRV Texture2D<float4>: kind=2, sampleCount=0, tags={0, 9 (F32)}
+					tagNode := MDRef(s.M.MDNode([]*Md{i32MD(0), i32MD(9)}))
+					node := s.M.MDNode([]*Md{
+						i32MD(uint32(i)), texUndef, emptyStr,
+						i32MD(r.space), i32MD(r.slot), i32MD(1), i32MD(2), i32MD(0), tagNode,
+					})
+					list = append(list, MDRef(node))
+					bindings = append(bindings, Binding{Kind: 3, Space: r.space, Register: r.slot, DXILKind: 2})
+				} else {
+					node := s.M.MDNode([]*Md{
+						i32MD(uint32(i)), rawUndef, emptyStr,
+						i32MD(r.space), i32MD(r.slot), i32MD(1), i32MD(11), i32MD(0), nil,
+					})
+					list = append(list, MDRef(node))
+					bindings = append(bindings, Binding{Kind: 4, Space: r.space, Register: r.slot, DXILKind: 11})
+				}
 			}
 			srvsMD = MDRef(s.M.MDNode(list))
 		}

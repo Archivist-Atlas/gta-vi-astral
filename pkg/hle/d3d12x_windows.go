@@ -1222,9 +1222,11 @@ func newD3D12XDevice() uintptr {
 			if err != nil || len(psProgs) == 0 {
 				return
 			}
-			// Pour les shaders 3D (après le boot UI > 5 000 draws), traduire directement RDNA2 -> DXIL SM 6.6
-			// en pur Go (SSA, ~2 ms/shader, zéro FXC/DXC, support 256 VGPRs & Bindless SM 6.6).
-			if !asyncLarge {
+			// Pour les shaders 3D (sans InputLayout Scaleform/UI ou gros shaders > 512 octets de code RDNA2),
+			// traduire directement RDNA2 -> DXIL SM 6.6 en pur Go (SSA, ~2 ms/shader, zéro FXC/DXC, 256 VGPRs & Bindless).
+			// Les petits shaders UI/Scaleform/Artworks restent sur le chemin HLSL éprouvé.
+			is3DShader := !asyncLarge && (len(gp.inputElems) == 0 || len(vsProgs[0].Code) > 512 || len(psProgs[0].Code) > 512)
+			if is3DShader {
 				vsDX, verr := shader.EmitDXIL(vsC, vsProgs[0])
 				psDX, perr := shader.EmitDXIL(psC, psProgs[0])
 				if verr == nil && perr == nil && len(vsDX.Bytecode) > 0 && len(psDX.Bytecode) > 0 {
@@ -1765,7 +1767,17 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[78] = cbListDispatch     // DispatchX (2020, 0x270)
 	cmdListSlots[80] = cbListDispatch     // DispatchX (2026 +2, 0x280)
 	cmdListSlots[81] = cbListDrawIdxX     // DrawIndexedX (0x288)
-	cmdListSlots[148] = cbListAllocUpload // AllocateUploadMemory (0x4A0)
+	var dispatchMeshOnce atomic.Bool
+	cbListDispatchMesh := syscall.NewCallback(func(this, x, y, z uintptr) uintptr {
+		listSlotHits[129].Add(1)
+		st.drawCalls.Add(1)
+		if dispatchMeshOnce.CompareAndSwap(false, true) {
+			slog.Info("ID3D12GraphicsCommandListX!DispatchMesh (#129) actif", "x", uint32(x), "y", uint32(y), "z", uint32(z))
+		}
+		return 0
+	})
+	cmdListSlots[129] = cbListDispatchMesh // DispatchMesh (2026 +2, 0x408)
+	cmdListSlots[148] = cbListAllocUpload  // AllocateUploadMemory (0x4A0)
 	cmdListProto := NewCOMObjectWithHeader("ID3D12GraphicsCommandListX", 160, 0x1000, cmdListSlots)
 	cmdListVtable := *(*uintptr)(osPtr(cmdListProto))
 
