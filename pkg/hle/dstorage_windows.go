@@ -476,12 +476,11 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 					return out, hasZero
 				}
 				pages, hasZero := readPages()
-				if hasZero && pages[0] == 0 {
-					// N'attend au maximum que 4 ms uniquement si la toute première page vaut 0
-					// (les pages finales à 0 sont des pages sparse volontaires — ne jamais dormir 100 ms dessus).
-					for retry := 0; retry < 2 && pages[0] == 0; retry++ {
+				if hasZero {
+					deadline := time.Now().Add(100 * time.Millisecond)
+					for hasZero && time.Now().Before(deadline) {
 						time.Sleep(2 * time.Millisecond)
-						pages, _ = readPages()
+						pages, hasZero = readPages()
 					}
 				}
 				if xmemWritePhysical(pages, pageOff, dst[:written]) {
@@ -505,9 +504,10 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 	runBatch := func(cmds []dsPendingCmd) {
 		t0 := time.Now()
 		// Exécute les lots consécutifs de lectures indépendantes en parallèle entre barrières Status/Signal
+		// (limité à 4 workers pour ne jamais affamer le décodeur vidéo Bink2 4K ou le thread de rendu).
 		workers := runtime.GOMAXPROCS(0)
-		if workers > 8 {
-			workers = 8
+		if workers > 4 {
+			workers = 4
 		}
 		batchHR := uint32(hresultOK)
 		for i := 0; i < len(cmds); {
@@ -609,10 +609,11 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		qs.mu.Lock()
 		batch := qs.unsubmitted
 		qs.unsubmitted = nil
-		qs.mu.Unlock()
-		if len(batch) > 0 {
-			runBatch(batch)
+		if len(batch) > 0 && !qs.closed {
+			qs.submitted = append(qs.submitted, batch)
+			qs.cond.Signal()
 		}
+		qs.mu.Unlock()
 	}
 	enqueueCmd := func(q uintptr, cmd dsPendingCmd) {
 		qs := getQueue(q)
