@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 )
 
-const shaderCacheVersion = "v1"
+const shaderCacheVersion = "v2"
 
 type dxbcDiskCache struct {
 	mu      sync.RWMutex

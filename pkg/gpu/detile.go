@@ -262,12 +262,11 @@ func DetileRDNA2(src []byte, width, height, bpe, block, swizzle uint32) []byte {
 	if totalBytes == 0 || totalBytes > (64<<20) {
 		return nil
 	}
-	dst := make([]byte, totalBytes)
-
 	kind, blockLog2, tiled := rdna2SwizzleInfo(swizzle)
 	if !tiled {
 		alignedRow := (linearRow + 255) &^ 255
 		if bh > 1 && alignedRow > linearRow && uint64(len(src)) >= uint64(alignedRow)*uint64(bh) {
+			dst := make([]byte, totalBytes)
 			for y := uint32(0); y < bh; y++ {
 				sOff := uint64(y) * uint64(alignedRow)
 				dOff := uint64(y) * uint64(linearRow)
@@ -275,9 +274,15 @@ func DetileRDNA2(src []byte, width, height, bpe, block, swizzle uint32) []byte {
 			}
 			return dst
 		}
+		if uint64(len(src)) >= totalBytes {
+			// Chemin zéro-allocation pour les plans vidéo 4K YUV linéaires alignés sur 256 o
+			return src[:totalBytes]
+		}
+		dst := make([]byte, totalBytes)
 		copy(dst, src)
 		return dst
 	}
+	dst := make([]byte, totalBytes)
 	var bpeLog2 uint32
 	for (uint32(1) << bpeLog2) < bpe && bpeLog2 < 4 {
 		bpeLog2++

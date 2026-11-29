@@ -224,3 +224,39 @@ func TestEmitHLSLPackedStageAndMIMGNSA(t *testing.T) {
 		}
 	}
 }
+
+func TestEmitHLSLHighVGPRAnd3DOpcodes(t *testing.T) {
+	code := make([]byte, 0, 32)
+	w := func(u uint32) {
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], u)
+		code = append(code, b[:]...)
+	}
+	// VOP1: v_mov_b32 v112, 1.0f (src0=242 -> 1.0f, op=0x01, vdst=112)
+	w((0b0111111 << 25) | (112 << 17) | (0x01 << 9) | 242)
+	// VOP2: v_add_f32 v67, v112, v112 (op=0x03, vdst=67, vsrc1=112, src0=256+112)
+	w((0x03 << 25) | (67 << 17) | (112 << 9) | (256 + 112))
+	// VOP3: v_cmp_lt_f32 s[0:1], v67, v112 (op=0x11, sdst=0, src0=256+67, src1=256+112)
+	w((0b110101 << 26) | (0x11 << 16) | 0)
+	w(((256 + 112) << 9) | (256 + 67))
+	// s_endpgm
+	w((0b101111111 << 23) | (0x01 << 16))
+
+	out, err := EmitHLSL(&Container{}, NativeProgram{Stage: StagePS, Code: code})
+	if err != nil {
+		t.Fatalf("EmitHLSL high VGPR échoué : %v", err)
+	}
+	if out.UnsupportedOps != 0 {
+		t.Fatalf("ops non supportés inattendus : %v\n%s", out.MissingOps, out.Source)
+	}
+	for _, want := range []string{
+		"uint v[116];",
+		"v[112] = 0x3F800000u;",
+		"v[67] = asuint(asfloat(v[112]) + asfloat(v[112]));",
+		"s[0] = ((asfloat(v[67]) < asfloat(v[112])) ? 1u : 0u);",
+	} {
+		if !strings.Contains(out.Source, want) {
+			t.Fatalf("ligne attendue %q absente :\n%s", want, out.Source)
+		}
+	}
+}

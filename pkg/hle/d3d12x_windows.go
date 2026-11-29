@@ -78,6 +78,13 @@ type fenceWaiter struct {
 	event uintptr
 }
 
+type cmdSigDesc struct {
+	byteStride uint32
+	kind       uint32 // 0=DRAW, 1=DRAW_INDEXED, 2=DISPATCH
+	argOffset  uint32
+	valid      bool
+}
+
 var k32SetEvent = k32.NewProc("SetEvent")
 
 type winMemBasicInfo struct {
@@ -178,6 +185,7 @@ type d3d12xState struct {
 	resGPUAddrs     map[uintptr]uint64
 	resDescs        map[uintptr]xgResourceDesc
 	rtvResources    map[uintptr]uintptr
+	cmdSigs         map[uintptr]cmdSigDesc
 	psos            map[uintptr]*guestPSO
 	dxbcBlobs       map[[16]byte][]byte
 	activeHostPSO   uintptr
@@ -217,6 +225,7 @@ type d3d12xState struct {
 	frameDraws      []gpu.HostDrawPass
 	listDraws       map[uintptr][]gpu.HostDrawPass
 	frameTexCache   map[uint64]*gpu.HostTextureUpload
+	yuvPlanePool    map[uint64][]byte
 	rtvSeenVAs      map[uint64]bool
 	lastClearColor  [4]float32
 	hasClearColor   bool
@@ -239,10 +248,12 @@ func newD3D12XDevice() uintptr {
 		resGPUAddrs:    make(map[uintptr]uint64),
 		resDescs:       make(map[uintptr]xgResourceDesc),
 		rtvResources:   make(map[uintptr]uintptr),
+		cmdSigs:        make(map[uintptr]cmdSigDesc),
 		psos:           make(map[uintptr]*guestPSO),
 		dxbcBlobs:      make(map[[16]byte][]byte),
 		listDraws:      make(map[uintptr][]gpu.HostDrawPass),
 		frameTexCache:  make(map[uint64]*gpu.HostTextureUpload),
+		yuvPlanePool:   make(map[uint64][]byte),
 		rtvSeenVAs:     make(map[uint64]bool),
 		lastClearColor: [4]float32{0.04, 0.05, 0.09, 1.0},
 	}
@@ -946,7 +957,19 @@ func newD3D12XDevice() uintptr {
 						srcAddr = uintptr(tx.GuestVA)
 					}
 					if sz > 0 && sz <= (16<<20) && isGuestReadable(srcAddr, sz) {
-						pix := make([]byte, sz)
+						var pix []byte
+						// Réutilise un tampon préalloué par VA pour les plans vidéo 4K YUV (R8_UNORM >= 1920px) :
+						// élimine ~740 Mio/s d'allocations heap et les pauses GC pendant la vidéo d'intro.
+						if tx.Format == 61 && tx.Width >= 1920 && len(st.yuvPlanePool) < 16 {
+							buf := st.yuvPlanePool[src.GuestVA]
+							if uint64(len(buf)) != sz {
+								buf = make([]byte, sz)
+								st.yuvPlanePool[src.GuestVA] = buf
+							}
+							pix = buf
+						} else {
+							pix = make([]byte, sz)
+						}
 						copy(pix, unsafe.Slice((*byte)(osPtr(srcAddr)), sz))
 						tx.Pixels = pix
 						st.frameTexCache[src.GuestVA] = &tx
@@ -1545,6 +1568,85 @@ func newD3D12XDevice() uintptr {
 		}
 		return 0
 	})
+	var indirectDrawOnce atomic.Bool
+	cbListExecuteIndirect := syscall.NewCallback(func(this, sig, maxCount, argBuf, argOff, countBuf, countOff uintptr) uintptr {
+		listSlotHits[61].Add(1)
+		st.mu.Lock()
+		cs, hasSig := st.cmdSigs[sig]
+		argBase := st.resGPUAddrs[argBuf]
+		var cntBase uint64
+		if countBuf != 0 {
+			cntBase = st.resGPUAddrs[countBuf]
+		}
+		st.mu.Unlock()
+		if !hasSig || !cs.valid || (cs.kind != 0 && cs.kind != 1) || argBase == 0 {
+			return 0
+		}
+		argVA := argBase + uint64(argOff)
+		if argVA < 0x10000 || argVA >= 0x800000000000 {
+			return 0
+		}
+		cnt := uint32(maxCount)
+		if cntBase >= 0x10000 && cntBase < 0x800000000000 {
+			cntVA := cntBase + uint64(countOff)
+			if isGuestReadable(uintptr(cntVA), 4) {
+				c := *(*uint32)(osPtr(uintptr(cntVA)))
+				if c < cnt {
+					cnt = c
+				}
+			}
+		}
+		if cnt == 0 {
+			return 0
+		}
+		if cnt > 64 {
+			cnt = 64
+		}
+		stride := uint64(cs.byteStride)
+		if stride == 0 {
+			if cs.kind == 1 {
+				stride = 20
+			} else {
+				stride = 16
+			}
+		}
+		for i := uint32(0); i < cnt; i++ {
+			ea := uintptr(argVA + uint64(i)*stride + uint64(cs.argOffset))
+			if cs.kind == 0 { // DRAW (16 octets)
+				if !isGuestReadable(ea, 16) {
+					break
+				}
+				vtxCount := *(*uint32)(osPtr(ea + 0))
+				instCount := *(*uint32)(osPtr(ea + 4))
+				startVtx := *(*uint32)(osPtr(ea + 8))
+				startInst := *(*uint32)(osPtr(ea + 12))
+				if vtxCount > 0 && vtxCount <= 10_000_000 && instCount > 0 && instCount <= 100_000 {
+					st.drawCalls.Add(1)
+					recordDrawPass(this, false, vtxCount, instCount, startVtx, 0, startInst)
+					if indirectDrawOnce.CompareAndSwap(false, true) {
+						slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif", "kind", "DRAW", "count", cnt, "vtx", vtxCount, "inst", instCount)
+					}
+				}
+			} else { // DRAW_INDEXED (20 octets)
+				if !isGuestReadable(ea, 20) {
+					break
+				}
+				idxCount := *(*uint32)(osPtr(ea + 0))
+				instCount := *(*uint32)(osPtr(ea + 4))
+				startIdx := *(*uint32)(osPtr(ea + 8))
+				baseVtx := *(*int32)(osPtr(ea + 12))
+				startInst := *(*uint32)(osPtr(ea + 16))
+				if idxCount > 0 && idxCount <= 10_000_000 && instCount > 0 && instCount <= 100_000 {
+					st.drawCalls.Add(1)
+					recordDrawPass(this, true, idxCount, instCount, startIdx, baseVtx, startInst)
+					if indirectDrawOnce.CompareAndSwap(false, true) {
+						slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif", "kind", "DRAW_INDEXED", "count", cnt, "idx", idxCount, "inst", instCount)
+					}
+				}
+			}
+		}
+		return 0
+	})
 	cmdListSlots[10] = cbListReset               // Reset
 	cmdListSlots[12] = cbListDrawInst            // DrawInstanced
 	cmdListSlots[13] = cbListDrawIdx             // DrawIndexedInstanced
@@ -1558,12 +1660,14 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[42] = cbListSetRootCBV          // SetGraphicsRootConstantBufferView (Xbox #42 = PC #38)
 	cmdListSlots[43] = cbListSetComputeRootSRV   // SetComputeRootShaderResourceView (Xbox #43 = PC #39)
 	cmdListSlots[44] = cbListSetRootSRV          // SetGraphicsRootShaderResourceView (Xbox #44 = PC #40)
-	cmdListSlots[47] = cbListSetIB        // IASetIndexBuffer (Xbox #47 = PC #43)
-	cmdListSlots[48] = cbListSetVB        // IASetVertexBuffers (Xbox #48 = PC #44)
-	cmdListSlots[50] = cbListSetRTVs      // OMSetRenderTargets (Xbox #50 = PC #46)
-	cmdListSlots[52] = cbListClearRTV     // ClearRenderTargetView (Xbox slot 52 = PC slot 48)
-	cmdListSlots[60] = cbListCopyMem      // CopyMemoryToMemoryX (2020, 0x1E0)
-	cmdListSlots[62] = cbListCopyMem      // CopyMemoryToMemoryX (2026 +2, 0x1F0)
+	cmdListSlots[47] = cbListSetIB               // IASetIndexBuffer (Xbox #47 = PC #43)
+	cmdListSlots[48] = cbListSetVB               // IASetVertexBuffers (Xbox #48 = PC #44)
+	cmdListSlots[50] = cbListSetRTVs             // OMSetRenderTargets (Xbox #50 = PC #46)
+	cmdListSlots[52] = cbListClearRTV            // ClearRenderTargetView (Xbox slot 52 = PC slot 48)
+	cmdListSlots[59] = cbListExecuteIndirect     // ExecuteIndirect (2020, 0x1D8)
+	cmdListSlots[60] = cbListCopyMem             // CopyMemoryToMemoryX (2020, 0x1E0)
+	cmdListSlots[61] = cbListExecuteIndirect     // ExecuteIndirect (2026 +2, 0x1E8)
+	cmdListSlots[62] = cbListCopyMem             // CopyMemoryToMemoryX (2026 +2, 0x1F0)
 	cmdListSlots[71] = cbListWrite32      // WriteValueBottomOfPipe 32-bit (2026 +2, 0x238)
 	cmdListSlots[72] = cbListWrite64      // WriteValueBottomOfPipe 64-bit / Timestamp (2026 +2, 0x240)
 	cmdListSlots[78] = cbListDispatch     // DispatchX (2020, 0x270)
@@ -2360,7 +2464,55 @@ func newD3D12XDevice() uintptr {
 	})
 	cbCreateCmdSig := syscall.NewCallback(func(this, desc, rootSig, iid, outPtr uintptr) uintptr {
 		if outPtr != 0 {
-			*(*uintptr)(osPtr(outPtr)) = newGenericChild("ID3D12CommandSignatureX")
+			obj := newGenericChild("ID3D12CommandSignatureX")
+			*(*uintptr)(osPtr(outPtr)) = obj
+			if obj != 0 && desc >= 0x10000 && isGuestReadable(desc, 16) {
+				byteStride := *(*uint32)(osPtr(desc + 0))
+				numArgs := *(*uint32)(osPtr(desc + 4))
+				pArgs := *(*uintptr)(osPtr(desc + 8))
+				if numArgs > 0 && numArgs <= 16 && pArgs >= 0x10000 && isGuestReadable(pArgs, uint64(numArgs)*16) {
+					var cs cmdSigDesc
+					cs.byteStride = byteStride
+					var curOff uint32
+					for i := uint32(0); i < numArgs; i++ {
+						ap := pArgs + uintptr(i)*16
+						argType := *(*uint32)(osPtr(ap + 0))
+						switch argType {
+						case 0: // DRAW
+							cs.kind = 0
+							cs.argOffset = curOff
+							cs.valid = true
+							curOff += 16
+						case 1: // DRAW_INDEXED
+							cs.kind = 1
+							cs.argOffset = curOff
+							cs.valid = true
+							curOff += 20
+						case 2: // DISPATCH
+							cs.kind = 2
+							cs.argOffset = curOff
+							cs.valid = true
+							curOff += 12
+						case 3, 4: // VERTEX_BUFFER_VIEW, INDEX_BUFFER_VIEW
+							curOff += 16
+						case 5: // CONSTANT
+							numVals := *(*uint32)(osPtr(ap + 12))
+							if numVals <= 64 {
+								curOff += numVals * 4
+							}
+						case 6, 7, 8: // CBV, SRV, UAV
+							curOff += 8
+						case 10: // DISPATCH_MESH
+							curOff += 12
+						}
+					}
+					if cs.valid {
+						st.mu.Lock()
+						st.cmdSigs[obj] = cs
+						st.mu.Unlock()
+					}
+				}
+			}
 		}
 		return hresultOK
 	})

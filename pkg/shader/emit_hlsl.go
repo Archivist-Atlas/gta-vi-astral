@@ -39,6 +39,56 @@ func EmitHLSL(c *Container, prog NativeProgram) (*HLSLOutput, error) {
 	}
 
 	insts := DecodeGFX10(prog.Code)
+	const maxSGPR = 106
+	maxVGPR := 64
+	if int(prog.VGPRs) > maxVGPR {
+		maxVGPR = int(prog.VGPRs)
+	}
+	for _, gi := range insts {
+		w0, w1 := gi.Word0, gi.Word1
+		bumpV := func(r uint32) {
+			if int(r)+4 > maxVGPR {
+				maxVGPR = int(r) + 4
+			}
+		}
+		switch gi.Encoding {
+		case EncVOP1:
+			bumpV((w0 >> 17) & 0xFF)
+			if s0 := w0 & 0x1FF; s0 >= 256 {
+				bumpV(s0 - 256)
+			}
+		case EncVOP2:
+			bumpV((w0 >> 17) & 0xFF)
+			bumpV((w0 >> 9) & 0xFF)
+			if s0 := w0 & 0x1FF; s0 >= 256 {
+				bumpV(s0 - 256)
+			}
+		case EncVOP3:
+			bumpV(w0 & 0xFF)
+			if s0 := w1 & 0x1FF; s0 >= 256 {
+				bumpV(s0 - 256)
+			}
+			if s1 := (w1 >> 9) & 0x1FF; s1 >= 256 {
+				bumpV(s1 - 256)
+			}
+			if s2 := (w1 >> 18) & 0x1FF; s2 >= 256 {
+				bumpV(s2 - 256)
+			}
+		case EncVOPC:
+			bumpV((w0 >> 9) & 0xFF)
+			if s0 := w0 & 0x1FF; s0 >= 256 {
+				bumpV(s0 - 256)
+			}
+		case EncVINTRP:
+			bumpV((w0 >> 18) & 0xFF)
+		case EncMIMG, EncMUBUF:
+			bumpV(w1 & 0xFF)
+			bumpV((w1 >> 8) & 0xFF)
+		}
+	}
+	if maxVGPR > 256 {
+		maxVGPR = 256
+	}
 	var b strings.Builder
 
 	entry := "VSMain"
@@ -95,9 +145,10 @@ func EmitHLSL(c *Container, prog NativeProgram) (*HLSLOutput, error) {
 		}
 		b.WriteString(fmt.Sprintf("\n[numthreads(%d, %d, %d)]\n", tx, ty, tz))
 		b.WriteString("void CSMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {\n")
-		b.WriteString("    uint s[64];\n")
-		b.WriteString("    uint v[64];\n")
-		b.WriteString("    [unroll] for (uint _i = 0; _i < 64; _i++) { s[_i] = 0u; v[_i] = 0u; }\n")
+		b.WriteString(fmt.Sprintf("    uint s[%d];\n", maxSGPR))
+		b.WriteString(fmt.Sprintf("    uint v[%d];\n", maxVGPR))
+		b.WriteString(fmt.Sprintf("    [unroll] for (uint _si = 0; _si < %d; _si++) s[_si] = 0u;\n", maxSGPR))
+		b.WriteString(fmt.Sprintf("    [unroll] for (uint _vi = 0; _vi < %d; _vi++) v[_vi] = 0u;\n", maxVGPR))
 		b.WriteString("    bool scc = (gid.x == 0xFFFFFFFFu);\n")
 		b.WriteString("    bool vcc = (gtid.x == 0xFFFFFFFFu);\n")
 		b.WriteString("    bool _exec = true;\n")
@@ -132,9 +183,10 @@ func EmitHLSL(c *Container, prog NativeProgram) (*HLSLOutput, error) {
 		b.WriteString("};\n\n")
 
 		b.WriteString(fmt.Sprintf("StageOut %s(StageIn inp) {\n", entry))
-		b.WriteString("    uint s[64];\n")
-		b.WriteString("    uint v[64];\n")
-		b.WriteString("    [unroll] for (uint _i = 0; _i < 64; _i++) { s[_i] = 0u; v[_i] = 0u; }\n")
+		b.WriteString(fmt.Sprintf("    uint s[%d];\n", maxSGPR))
+		b.WriteString(fmt.Sprintf("    uint v[%d];\n", maxVGPR))
+		b.WriteString(fmt.Sprintf("    [unroll] for (uint _si = 0; _si < %d; _si++) s[_si] = 0u;\n", maxSGPR))
+		b.WriteString(fmt.Sprintf("    [unroll] for (uint _vi = 0; _vi < %d; _vi++) v[_vi] = 0u;\n", maxVGPR))
 		b.WriteString("    bool scc = false;\n")
 		b.WriteString("    bool vcc = false;\n")
 		b.WriteString("    bool _exec = true;\n")
@@ -254,7 +306,7 @@ func EmitHLSL(c *Container, prog NativeProgram) (*HLSLOutput, error) {
 
 	if !hasBranches {
 		for _, gi := range insts {
-			emitSingleInst(&b, gi, isPS, isCS, inputs, mimgTexIdx, out, "    ")
+			emitSingleInst(&b, gi, isPS, isCS, inputs, mimgTexIdx, out, "    ", maxVGPR)
 		}
 	} else {
 		// Découpage en blocs de base par PC cible (branches SOPP + PC suivant)
@@ -326,7 +378,7 @@ func EmitHLSL(c *Container, prog NativeProgram) (*HLSLOutput, error) {
 					terminated = true
 					break
 				}
-				emitSingleInst(&b, gi, isPS, isCS, inputs, mimgTexIdx, out, "            ")
+				emitSingleInst(&b, gi, isPS, isCS, inputs, mimgTexIdx, out, "            ", maxVGPR)
 			}
 			if !terminated {
 				if blk.nextPC == 0xFFFFFFFF {
@@ -373,7 +425,7 @@ func EmitHLSL(c *Container, prog NativeProgram) (*HLSLOutput, error) {
 	return out, nil
 }
 
-func emitSingleInst(b *strings.Builder, gi GFX10Inst, isPS, isCS bool, inputs []SigElement, mimgTexIdx map[uint32]int, out *HLSLOutput, indent string) {
+func emitSingleInst(b *strings.Builder, gi GFX10Inst, isPS, isCS bool, inputs []SigElement, mimgTexIdx map[uint32]int, out *HLSLOutput, indent string, maxVGPR int) {
 	if isSchedulingOnly(gi) || gi.IsEndPgm {
 		out.LoweredInsts++
 		return
@@ -391,7 +443,7 @@ func emitSingleInst(b *strings.Builder, gi GFX10Inst, isPS, isCS bool, inputs []
 		out.LoweredInsts++
 		return
 	}
-	if stmt, ok := lowerGFX10ToHLSL(gi, isPS, isCS, inputs, mimgTexIdx[gi.PC]); ok {
+	if stmt, ok := lowerGFX10ToHLSL(gi, isPS, isCS, inputs, mimgTexIdx[gi.PC], maxVGPR); ok {
 		if stmt != "" {
 			switch gi.Encoding {
 			case EncVOP1, EncVOP2, EncVOP3, EncVOPC, EncMIMG:
@@ -453,9 +505,9 @@ func swizzleForMask(expr string, el SigElement) string {
 }
 
 // gfx10SrcU32 résout un opérande source 9 bits GFX10 (SGPR, constante inline, littéral 32 bits, VGPR) en expression HLSL uint.
-func gfx10SrcU32(src uint32, lit uint32, hasLit bool) string {
+func gfx10SrcU32(src uint32, lit uint32, hasLit bool, maxVGPR int) string {
 	switch {
-	case src < 64:
+	case src < 106:
 		return fmt.Sprintf("s[%d]", src)
 	case src == 106: // VCC_LO
 		return "(vcc ? 1u : 0u)"
@@ -485,28 +537,26 @@ func gfx10SrcU32(src uint32, lit uint32, hasLit bool) string {
 		return fmt.Sprintf("0x%08Xu", math.Float32bits(1.0/(2.0*math.Pi)))
 	case src == 255 && hasLit:
 		return fmt.Sprintf("0x%08Xu", lit)
-	case src >= 256 && src < 320:
+	case src >= 256 && int(src-256) < maxVGPR:
 		return fmt.Sprintf("v[%d]", src-256)
 	default:
 		return "0u"
 	}
 }
 
-func gfx10SrcF32(src uint32, lit uint32, hasLit bool) string {
-	return fmt.Sprintf("asfloat(%s)", gfx10SrcU32(src, lit, hasLit))
-}
-
-func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx int) (string, bool) {
+func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx int, maxVGPR int) (string, bool) {
+	const maxSGPR = uint32(106)
+	maxV := uint32(maxVGPR)
 	w0, w1 := gi.Word0, gi.Word1
 	switch gi.Encoding {
 	case EncVOP1:
 		src0 := w0 & 0x1FF
 		op := (w0 >> 9) & 0xFF
 		vdst := (w0 >> 17) & 0xFF
-		if vdst >= 64 {
+		if vdst >= maxV {
 			return "", false
 		}
-		su := gfx10SrcU32(src0, gi.Literal, gi.HasLit)
+		su := gfx10SrcU32(src0, gi.Literal, gi.HasLit, maxVGPR)
 		sf := fmt.Sprintf("asfloat(%s)", su)
 		switch op {
 		case 0x00: // v_nop
@@ -514,7 +564,10 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		case 0x01: // v_mov_b32
 			return fmt.Sprintf("v[%d] = %s;", vdst, su), true
 		case 0x02: // v_readfirstlane_b32
-			return fmt.Sprintf("s[%d] = %s;", vdst, su), true
+			if vdst < maxSGPR {
+				return fmt.Sprintf("s[%d] = %s;", vdst, su), true
+			}
+			return "", true
 		case 0x05: // v_cvt_f32_i32
 			return fmt.Sprintf("v[%d] = asuint((float)asint(%s));", vdst, su), true
 		case 0x06: // v_cvt_f32_u32
@@ -527,6 +580,14 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			return fmt.Sprintf("v[%d] = f32tof16(%s);", vdst, sf), true
 		case 0x0B: // v_cvt_f32_f16
 			return fmt.Sprintf("v[%d] = asuint(f16tof32(%s));", vdst, su), true
+		case 0x11: // v_cvt_f32_ubyte0
+			return fmt.Sprintf("v[%d] = asuint((float)(%s & 0xFFu));", vdst, su), true
+		case 0x12: // v_cvt_f32_ubyte1
+			return fmt.Sprintf("v[%d] = asuint((float)((%s >> 8) & 0xFFu));", vdst, su), true
+		case 0x13: // v_cvt_f32_ubyte2
+			return fmt.Sprintf("v[%d] = asuint((float)((%s >> 16) & 0xFFu));", vdst, su), true
+		case 0x14: // v_cvt_f32_ubyte3
+			return fmt.Sprintf("v[%d] = asuint((float)((%s >> 24) & 0xFFu));", vdst, su), true
 		case 0x20: // v_fract_f32
 			return fmt.Sprintf("v[%d] = asuint(frac(%s));", vdst, sf), true
 		case 0x21: // v_trunc_f32
@@ -541,10 +602,12 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			return fmt.Sprintf("v[%d] = asuint(exp2(%s));", vdst, sf), true
 		case 0x27: // v_log_f32
 			return fmt.Sprintf("v[%d] = asuint(log2(max(1e-20, %s)));", vdst, sf), true
-		case 0x2A: // v_rcp_f32
+		case 0x2A, 0x2B: // v_rcp_f32 / v_rcp_iflag_f32
 			return fmt.Sprintf("v[%d] = asuint(rcp(%s));", vdst, sf), true
 		case 0x2E: // v_rsq_f32
 			return fmt.Sprintf("v[%d] = asuint(rsqrt(max(1e-20, %s)));", vdst, sf), true
+		case 0x32: // v_bfrev_b32
+			return fmt.Sprintf("v[%d] = reversebits(%s);", vdst, su), true
 		case 0x33: // v_sqrt_f32
 			return fmt.Sprintf("v[%d] = asuint(sqrt(max(0.0, %s)));", vdst, sf), true
 		case 0x35: // v_sin_f32
@@ -553,6 +616,10 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			return fmt.Sprintf("v[%d] = asuint(cos(%s * 6.2831853));", vdst, sf), true
 		case 0x37: // v_not_b32
 			return fmt.Sprintf("v[%d] = ~(%s);", vdst, su), true
+		case 0x3A: // v_ffbh_u32
+			return fmt.Sprintf("v[%d] = firstbithigh(%s);", vdst, su), true
+		case 0x3B: // v_ffbl_b32
+			return fmt.Sprintf("v[%d] = firstbitlow(%s);", vdst, su), true
 		}
 
 	case EncVOP2:
@@ -560,10 +627,10 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		vsrc1 := (w0 >> 9) & 0xFF
 		vdst := (w0 >> 17) & 0xFF
 		op := (w0 >> 25) & 0x3F
-		if vdst >= 64 || vsrc1 >= 64 {
+		if vdst >= maxV || vsrc1 >= maxV {
 			return "", false
 		}
-		s0u := gfx10SrcU32(src0, gi.Literal, gi.HasLit)
+		s0u := gfx10SrcU32(src0, gi.Literal, gi.HasLit, maxVGPR)
 		s0f := fmt.Sprintf("asfloat(%s)", s0u)
 		s1u := fmt.Sprintf("v[%d]", vsrc1)
 		s1f := fmt.Sprintf("asfloat(v[%d])", vsrc1)
@@ -582,11 +649,19 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			return fmt.Sprintf("v[%d] = asuint(min(%s, %s));", vdst, s0f, s1f), true
 		case 0x10: // v_max_f32
 			return fmt.Sprintf("v[%d] = asuint(max(%s, %s));", vdst, s0f, s1f), true
-		case 0x18: // v_lshrrev_b32
-			return fmt.Sprintf("v[%d] = (%s >> (%s & 31u));", vdst, s1u, s0u), true
-		case 0x19: // v_ashrrev_i32
+		case 0x11: // v_min_i32
+			return fmt.Sprintf("v[%d] = asuint(min(asint(%s), asint(%s)));", vdst, s0u, s1u), true
+		case 0x12: // v_max_i32
+			return fmt.Sprintf("v[%d] = asuint(max(asint(%s), asint(%s)));", vdst, s0u, s1u), true
+		case 0x13: // v_min_u32
+			return fmt.Sprintf("v[%d] = min(%s, %s);", vdst, s0u, s1u), true
+		case 0x14: // v_max_u32
+			return fmt.Sprintf("v[%d] = max(%s, %s);", vdst, s0u, s1u), true
+		case 0x15, 0x19: // v_ashrrev_i32 (GFX10/GFX9)
 			return fmt.Sprintf("v[%d] = asuint(asint(%s) >> (%s & 31u));", vdst, s1u, s0u), true
-		case 0x1A: // v_lshlrev_b32
+		case 0x16, 0x18: // v_lshrrev_b32 (GFX10/GFX9)
+			return fmt.Sprintf("v[%d] = (%s >> (%s & 31u));", vdst, s1u, s0u), true
+		case 0x17, 0x1A: // v_lshlrev_b32 (GFX10/GFX9)
 			return fmt.Sprintf("v[%d] = (%s << (%s & 31u));", vdst, s1u, s0u), true
 		case 0x1B: // v_and_b32
 			return fmt.Sprintf("v[%d] = (%s & %s);", vdst, s0u, s1u), true
@@ -594,11 +669,13 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			return fmt.Sprintf("v[%d] = (%s | %s);", vdst, s0u, s1u), true
 		case 0x1D: // v_xor_b32
 			return fmt.Sprintf("v[%d] = (%s ^ %s);", vdst, s0u, s1u), true
-		case 0x25: // v_add_nc_u32
+		case 0x1E: // v_xnor_b32
+			return fmt.Sprintf("v[%d] = ~(%s ^ %s);", vdst, s0u, s1u), true
+		case 0x25, 0x28: // v_add_nc_u32 / v_add_co_ci_u32
 			return fmt.Sprintf("v[%d] = (%s + %s);", vdst, s0u, s1u), true
-		case 0x26: // v_sub_nc_u32
+		case 0x26, 0x29: // v_sub_nc_u32 / v_sub_co_ci_u32
 			return fmt.Sprintf("v[%d] = (%s - %s);", vdst, s0u, s1u), true
-		case 0x27: // v_subrev_nc_u32
+		case 0x27, 0x2A: // v_subrev_nc_u32 / v_subrev_co_ci_u32
 			return fmt.Sprintf("v[%d] = (%s - %s);", vdst, s1u, s0u), true
 		case 0x2B: // v_fmac_f32
 			return fmt.Sprintf("v[%d] = asuint(%s * %s + asfloat(v[%d]));", vdst, s0f, s1f, vdst), true
@@ -608,6 +685,18 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			return fmt.Sprintf("v[%d] = asuint(%s * %s + asfloat(0x%08Xu));", vdst, s0f, s1f, gi.Literal), true
 		case 0x2F: // v_cvt_pkrtz_f16_f32 (pack deux float32 en FP16x2 pour exp mrt0 compr)
 			return fmt.Sprintf("v[%d] = (f32tof16(%s) & 0xFFFFu) | (f32tof16(%s) << 16);", vdst, s0f, s1f), true
+		case 0x32: // v_add_f16
+			return fmt.Sprintf("v[%d] = f32tof16(f16tof32(%s) + f16tof32(%s));", vdst, s0u, s1u), true
+		case 0x33: // v_sub_f16
+			return fmt.Sprintf("v[%d] = f32tof16(f16tof32(%s) - f16tof32(%s));", vdst, s0u, s1u), true
+		case 0x34: // v_subrev_f16
+			return fmt.Sprintf("v[%d] = f32tof16(f16tof32(%s) - f16tof32(%s));", vdst, s1u, s0u), true
+		case 0x35: // v_mul_f16
+			return fmt.Sprintf("v[%d] = f32tof16(f16tof32(%s) * f16tof32(%s));", vdst, s0u, s1u), true
+		case 0x39: // v_max_f16
+			return fmt.Sprintf("v[%d] = f32tof16(max(f16tof32(%s), f16tof32(%s)));", vdst, s0u, s1u), true
+		case 0x3A: // v_min_f16
+			return fmt.Sprintf("v[%d] = f32tof16(min(f16tof32(%s), f16tof32(%s)));", vdst, s0u, s1u), true
 		}
 
 	case EncVOP3:
@@ -616,20 +705,52 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		src0 := w1 & 0x1FF
 		src1 := (w1 >> 9) & 0x1FF
 		src2 := (w1 >> 18) & 0x1FF
-		if vdst >= 64 {
-			return "", false
-		}
-		s0u := gfx10SrcU32(src0, gi.Literal, gi.HasLit)
-		s1u := gfx10SrcU32(src1, gi.Literal, gi.HasLit)
-		s2u := gfx10SrcU32(src2, gi.Literal, gi.HasLit)
+		s0u := gfx10SrcU32(src0, gi.Literal, gi.HasLit, maxVGPR)
+		s1u := gfx10SrcU32(src1, gi.Literal, gi.HasLit, maxVGPR)
+		s2u := gfx10SrcU32(src2, gi.Literal, gi.HasLit, maxVGPR)
 		s0f := fmt.Sprintf("asfloat(%s)", s0u)
 		s1f := fmt.Sprintf("asfloat(%s)", s1u)
 		s2f := fmt.Sprintf("asfloat(%s)", s2u)
+		// VOP3 comparaisons v_cmp_* (op 0x000..0x0FF) : écrivent un masque scalaire sdst (ou vcc si 106)
+		if op < 0x100 {
+			cond := cmpCond(op & 0x7)
+			var expr string
+			if cond != "" {
+				switch {
+				case op < 0x20:
+					expr = fmt.Sprintf("(%s %s %s)", s0f, cond, s1f)
+				case op >= 0x80 && op < 0xA0:
+					expr = fmt.Sprintf("(asint(%s) %s asint(%s))", s0u, cond, s1u)
+				case op >= 0xC0 && op < 0xE0:
+					expr = fmt.Sprintf("(%s %s %s)", s0u, cond, s1u)
+				}
+			} else if op&0x7 == 0 {
+				expr = "false"
+			} else if op&0x7 == 7 {
+				expr = "true"
+			}
+			if expr != "" {
+				if vdst == 106 {
+					return fmt.Sprintf("vcc = %s;", expr), true
+				}
+				if vdst < maxSGPR {
+					return fmt.Sprintf("s[%d] = (%s ? 1u : 0u);", vdst, expr), true
+				}
+				return fmt.Sprintf("vcc = %s;", expr), true
+			}
+		}
+		if vdst >= maxV {
+			return "", false
+		}
 		switch op {
 		case 0x14B, 0x141: // v_fma_f32 / v_mad_f32
 			return fmt.Sprintf("v[%d] = asuint(%s * %s + %s);", vdst, s0f, s1f, s2f), true
+		case 0x142, 0x144: // v_mul_i32_i24 / v_mul_u32_u24
+			return fmt.Sprintf("v[%d] = (%s * %s);", vdst, s0u, s1u), true
 		case 0x169: // v_mul_lo_u32
 			return fmt.Sprintf("v[%d] = (%s * %s);", vdst, s0u, s1u), true
+		case 0x155: // v_med3_i32
+			return fmt.Sprintf("v[%d] = asuint(clamp(asint(%s), min(asint(%s), asint(%s)), max(asint(%s), asint(%s))));", vdst, s0u, s1u, s2u, s1u, s2u), true
 		case 0x157: // v_med3_f32 (GFX10)
 			return fmt.Sprintf("v[%d] = asuint(clamp(%s, min(%s, %s), max(%s, %s)));", vdst, s0f, s1f, s2f, s1f, s2f), true
 		case 0x150, 0x151: // v_min3_f32 (GFX9/GFX10)
@@ -641,20 +762,32 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		case 0x14A: // v_bfi_b32
 			return fmt.Sprintf("v[%d] = ((%s & %s) | (~%s & %s));", vdst, s0u, s1u, s0u, s2u), true
 		case 0x101: // v_cndmask_b32 (VOP3)
-			return fmt.Sprintf("v[%d] = vcc ? %s : %s;", vdst, s1u, s0u), true
+			return fmt.Sprintf("v[%d] = (%s != 0u) ? %s : %s;", vdst, s2u, s1u, s0u), true
 		case 0x103: // v_add_f32 (VOP3)
 			return fmt.Sprintf("v[%d] = asuint(%s + %s);", vdst, s0f, s1f), true
 		case 0x104: // v_sub_f32 (VOP3)
 			return fmt.Sprintf("v[%d] = asuint(%s - %s);", vdst, s0f, s1f), true
+		case 0x105: // v_subrev_f32 (VOP3)
+			return fmt.Sprintf("v[%d] = asuint(%s - %s);", vdst, s1f, s0f), true
 		case 0x107, 0x108: // v_mul_f32 (VOP3)
 			return fmt.Sprintf("v[%d] = asuint(%s * %s);", vdst, s0f, s1f), true
 		case 0x10F: // v_min_f32 (VOP3)
 			return fmt.Sprintf("v[%d] = asuint(min(%s, %s));", vdst, s0f, s1f), true
 		case 0x110: // v_max_f32 (VOP3)
 			return fmt.Sprintf("v[%d] = asuint(max(%s, %s));", vdst, s0f, s1f), true
-		case 0x118: // v_lshrrev_b32 (VOP3)
+		case 0x111: // v_min_i32 (VOP3)
+			return fmt.Sprintf("v[%d] = asuint(min(asint(%s), asint(%s)));", vdst, s0u, s1u), true
+		case 0x112: // v_max_i32 (VOP3)
+			return fmt.Sprintf("v[%d] = asuint(max(asint(%s), asint(%s)));", vdst, s0u, s1u), true
+		case 0x113: // v_min_u32 (VOP3)
+			return fmt.Sprintf("v[%d] = min(%s, %s);", vdst, s0u, s1u), true
+		case 0x114: // v_max_u32 (VOP3)
+			return fmt.Sprintf("v[%d] = max(%s, %s);", vdst, s0u, s1u), true
+		case 0x115, 0x119: // v_ashrrev_i32 (VOP3)
+			return fmt.Sprintf("v[%d] = asuint(asint(%s) >> (%s & 31u));", vdst, s1u, s0u), true
+		case 0x116, 0x118: // v_lshrrev_b32 (VOP3)
 			return fmt.Sprintf("v[%d] = (%s >> (%s & 31u));", vdst, s1u, s0u), true
-		case 0x11A: // v_lshlrev_b32 (VOP3)
+		case 0x117, 0x11A: // v_lshlrev_b32 (VOP3)
 			return fmt.Sprintf("v[%d] = (%s << (%s & 31u));", vdst, s1u, s0u), true
 		case 0x11B: // v_and_b32 (VOP3)
 			return fmt.Sprintf("v[%d] = (%s & %s);", vdst, s0u, s1u), true
@@ -662,12 +795,18 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			return fmt.Sprintf("v[%d] = (%s | %s);", vdst, s0u, s1u), true
 		case 0x11D: // v_xor_b32 (VOP3)
 			return fmt.Sprintf("v[%d] = (%s ^ %s);", vdst, s0u, s1u), true
-		case 0x125, 0x20F: // v_add_nc_u32 / v_add_co_u32
+		case 0x125, 0x128, 0x20F: // v_add_nc_u32 / v_add_co_u32
 			return fmt.Sprintf("v[%d] = (%s + %s);", vdst, s0u, s1u), true
-		case 0x126, 0x210: // v_sub_nc_u32 / v_sub_co_u32
+		case 0x126, 0x129, 0x210: // v_sub_nc_u32 / v_sub_co_u32
 			return fmt.Sprintf("v[%d] = (%s - %s);", vdst, s0u, s1u), true
+		case 0x127, 0x12A: // v_subrev_nc_u32 / v_subrev_co_ci_u32
+			return fmt.Sprintf("v[%d] = (%s - %s);", vdst, s1u, s0u), true
 		case 0x156: // v_alignbit_b32
 			return fmt.Sprintf("v[%d] = ((%s << (32u - (%s & 31u))) | (%s >> (%s & 31u)));", vdst, s0u, s2u, s1u, s2u), true
+		case 0x342: // v_fma_f16
+			return fmt.Sprintf("v[%d] = f32tof16(f16tof32(%s) * f16tof32(%s) + f16tof32(%s));", vdst, s0u, s1u, s2u), true
+		case 0x35A: // v_pack_b32_f16
+			return fmt.Sprintf("v[%d] = (%s & 0xFFFFu) | ((%s & 0xFFFFu) << 16);", vdst, s0u, s1u), true
 		case 0x36D: // v_add3_u32
 			return fmt.Sprintf("v[%d] = (%s + %s + %s);", vdst, s0u, s1u, s2u), true
 		case 0x36F: // v_lshl_or_b32
@@ -680,27 +819,27 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		src0 := w0 & 0x1FF
 		vsrc1 := (w0 >> 9) & 0xFF
 		op := (w0 >> 17) & 0xFF
-		if vsrc1 >= 64 {
+		if vsrc1 >= maxV {
 			return "", false
 		}
-		s0u := gfx10SrcU32(src0, gi.Literal, gi.HasLit)
+		s0u := gfx10SrcU32(src0, gi.Literal, gi.HasLit, maxVGPR)
 		s0f := fmt.Sprintf("asfloat(%s)", s0u)
 		s1u := fmt.Sprintf("v[%d]", vsrc1)
 		s1f := fmt.Sprintf("asfloat(v[%d])", vsrc1)
-		// v_cmp_*_f32 (0x00..0x0F), v_cmpx_*_f32 (0x10..0x1F), v_cmp_*_i32 (0x80..0x87), v_cmp_*_u32 (0xC0..0xC7)
+		// v_cmp_* / v_cmpx_* : f32 (0x00..0x1F), i32 (0x80..0x9F), u32 (0xC0..0xDF)
 		cond := cmpCond(op & 0x7)
 		if cond != "" {
 			switch {
 			case op < 0x20:
 				return fmt.Sprintf("vcc = (%s %s %s);", s0f, cond, s1f), true
-			case op >= 0x80 && op < 0x88:
+			case op >= 0x80 && op < 0xA0:
 				return fmt.Sprintf("vcc = (asint(%s) %s asint(%s));", s0u, cond, s1u), true
-			case op >= 0xC0 && op < 0xC8:
+			case op >= 0xC0 && op < 0xE0:
 				return fmt.Sprintf("vcc = (%s %s %s);", s0u, cond, s1u), true
 			}
-		} else if op == 0x00 || op == 0x08 || op == 0x10 || op == 0x18 {
+		} else if op&0x7 == 0 {
 			return "vcc = false;", true
-		} else if op == 0x07 || op == 0x0F || op == 0x17 || op == 0x1F {
+		} else if op&0x7 == 7 {
 			return "vcc = true;", true
 		}
 
@@ -708,8 +847,8 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		ssrc0 := w0 & 0xFF
 		ssrc1 := (w0 >> 8) & 0xFF
 		op := (w0 >> 16) & 0x7F
-		s0 := gfx10SrcU32(ssrc0, gi.Literal, gi.HasLit)
-		s1 := gfx10SrcU32(ssrc1, gi.Literal, gi.HasLit)
+		s0 := gfx10SrcU32(ssrc0, gi.Literal, gi.HasLit, maxVGPR)
+		s1 := gfx10SrcU32(ssrc1, gi.Literal, gi.HasLit, maxVGPR)
 		switch op {
 		case 0x00: // s_cmp_eq_i32
 			return fmt.Sprintf("scc = (asint(%s) == asint(%s));", s0, s1), true
@@ -741,7 +880,7 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		ssrc0 := w0 & 0xFF
 		op := (w0 >> 8) & 0xFF
 		sdst := (w0 >> 16) & 0x7F
-		su := gfx10SrcU32(ssrc0, gi.Literal, gi.HasLit)
+		su := gfx10SrcU32(ssrc0, gi.Literal, gi.HasLit, maxVGPR)
 		if sdst == 126 { // EXEC_LO
 			switch op {
 			case 0x03, 0x04: // s_mov_b32 / s_mov_b64 exec, src
@@ -751,19 +890,27 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			}
 			return "", true
 		}
-		if sdst >= 64 {
+		if sdst >= maxSGPR {
 			return "", true
 		}
 		switch op {
 		case 0x03: // s_mov_b32
 			return fmt.Sprintf("s[%d] = %s;", sdst, su), true
 		case 0x04: // s_mov_b64
-			if sdst+1 < 64 {
+			if sdst+1 < maxSGPR {
 				return fmt.Sprintf("s[%d] = %s; s[%d] = 0u;", sdst, su, sdst+1), true
 			}
 			return fmt.Sprintf("s[%d] = %s;", sdst, su), true
+		case 0x05: // s_cmov_b32
+			return fmt.Sprintf("if (scc) s[%d] = %s;", sdst, su), true
+		case 0x06: // s_cmov_b64
+			return fmt.Sprintf("if (scc) s[%d] = %s;", sdst, su), true
 		case 0x07: // s_not_b32
 			return fmt.Sprintf("s[%d] = ~(%s);", sdst, su), true
+		case 0x0A: // s_bcnt1_i32_b32
+			return fmt.Sprintf("s[%d] = countbits(%s);", sdst, su), true
+		case 0x0B: // s_ff1_i32_b32
+			return fmt.Sprintf("s[%d] = firstbitlow(%s);", sdst, su), true
 		case 0x1D: // s_wqm_b64
 			return "", true
 		case 0x20, 0x21, 0x24, 0x3C: // s_and_saveexec_b64 / b32
@@ -780,11 +927,18 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		imm16 := int16(w0 & 0xFFFF)
 		sdst := (w0 >> 16) & 0x7F
 		op := (w0 >> 23) & 0x1F
-		if sdst >= 64 {
+		if sdst >= maxSGPR {
 			return "", true
 		}
-		if op == 0x00 { // s_movk_i32
+		switch op {
+		case 0x00: // s_movk_i32
 			return fmt.Sprintf("s[%d] = asuint(%d);", sdst, int32(imm16)), true
+		case 0x02: // s_cmovk_i32
+			return fmt.Sprintf("if (scc) s[%d] = asuint(%d);", sdst, int32(imm16)), true
+		case 0x0F: // s_addk_i32
+			return fmt.Sprintf("s[%d] = asuint(asint(s[%d]) + %d);", sdst, sdst, int32(imm16)), true
+		case 0x10: // s_mulk_i32
+			return fmt.Sprintf("s[%d] = asuint(asint(s[%d]) * %d);", sdst, sdst, int32(imm16)), true
 		}
 
 	case EncSOP2:
@@ -792,8 +946,8 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		ssrc1 := (w0 >> 8) & 0xFF
 		sdst := (w0 >> 16) & 0x7F
 		op := (w0 >> 23) & 0x7F
-		s0 := gfx10SrcU32(ssrc0, gi.Literal, gi.HasLit)
-		s1 := gfx10SrcU32(ssrc1, gi.Literal, gi.HasLit)
+		s0 := gfx10SrcU32(ssrc0, gi.Literal, gi.HasLit, maxVGPR)
+		s1 := gfx10SrcU32(ssrc1, gi.Literal, gi.HasLit, maxVGPR)
 		if sdst == 126 { // EXEC_LO : masquage par lane (ex. branches sRGB / if-else)
 			switch op {
 			case 0x0E, 0x0F: // s_and_b32 / b64
@@ -807,7 +961,7 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			}
 			return "", true
 		}
-		if sdst >= 64 {
+		if sdst >= maxSGPR {
 			return "", true
 		}
 		switch op {
@@ -858,7 +1012,7 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		case 0x04, 0x0C: // s_load_dwordx16 / s_buffer_load_dwordx16
 			count = 16
 		}
-		if count > 0 && sdata+count <= 64 {
+		if count > 0 && sdata+count <= maxSGPR {
 			var parts []string
 			for i := uint32(0); i < count; i++ {
 				parts = append(parts, fmt.Sprintf("s[%d] = _readCB(%du);", sdata+i, off+i*4))
@@ -884,14 +1038,14 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		case 0x0E: // buffer_load_dwordx4
 			count = 4
 		}
-		if count > 0 && vdata+count <= 64 {
+		if count > 0 && vdata+count <= maxV {
 			var addrExpr string
 			switch {
-			case idxen != 0 && offen == 0 && vaddr < 64:
+			case idxen != 0 && offen == 0 && vaddr < maxV:
 				addrExpr = fmt.Sprintf("(v[%d] * 16u + %du)", vaddr, off)
-			case offen != 0 && idxen == 0 && vaddr < 64:
+			case offen != 0 && idxen == 0 && vaddr < maxV:
 				addrExpr = fmt.Sprintf("(v[%d] + %du)", vaddr, off)
-			case idxen != 0 && offen != 0 && vaddr+1 < 64:
+			case idxen != 0 && offen != 0 && vaddr+1 < maxV:
 				addrExpr = fmt.Sprintf("(v[%d] * 16u + v[%d] + %du)", vaddr, vaddr+1, off)
 			default:
 				addrExpr = fmt.Sprintf("%du", off)
@@ -904,7 +1058,7 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			parts = append(parts, "}")
 			return strings.Join(parts, " "), true
 		}
-		if isCS && (op >= 0x18 && op <= 0x1B) && vdata < 64 { // buffer_store_dword*
+		if isCS && (op >= 0x18 && op <= 0x1B) && vdata < maxV { // buffer_store_dword*
 			return fmt.Sprintf("UAV0.Store((dtid.x * 4u + %du) & 0xFFFFCu, v[%d]);", off, vdata), true
 		}
 
@@ -915,7 +1069,7 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		attrChan := (w0 >> 8) & 0x3
 		attr := (w0 >> 10) & 0x3F
 		vdst := (w0 >> 18) & 0xFF
-		if vdst >= 64 {
+		if vdst >= maxV {
 			return "", false
 		}
 		ch := "xyzw"[attrChan]
@@ -960,10 +1114,10 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		vdata := (w1 >> 8) & 0xFF
 		vaddr := w1 & 0xFF
 		if isCS {
-			if op >= 0x08 && op <= 0x0F && vdata < 64 { // image_store*
+			if op >= 0x08 && op <= 0x0F && vdata < maxV { // image_store*
 				return fmt.Sprintf("UAV0.Store(((dtid.x + dtid.y * 64u + dtid.z * 4096u) * 4u) & 0xFFFFCu, v[%d]);", vdata), true
 			}
-			if op <= 0x07 && vdata+3 < 64 { // image_load*
+			if op <= 0x07 && vdata+3 < maxV { // image_load*
 				return fmt.Sprintf("{ uint _m = UAV0.Load(((dtid.x + dtid.y * 64u) * 4u) & 0xFFFFCu); v[%d]=_m; v[%d]=_m; v[%d]=_m; v[%d]=0x3F800000u; }", vdata, vdata+1, vdata+2, vdata+3), true
 			}
 			return "", false
@@ -976,7 +1130,7 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		if gi.NSACount > 0 {
 			vaddrV = gi.NSA[0] & 0xFF
 		}
-		if vdata < 64 && vaddrU < 64 && vaddrV < 64 {
+		if vdata < maxV && vaddrU < maxV && vaddrV < maxV {
 			dmask := (w0 >> 8) & 0xF
 			if dmask == 0 {
 				dmask = 0xF
@@ -986,7 +1140,7 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 			sb.WriteString(fmt.Sprintf("{ float4 _t = Tex%d.Sample(Samp0, float2(asfloat(v[%d]), asfloat(v[%d])));", texIdx, vaddrU, vaddrV))
 			dstReg := vdata
 			for c := uint32(0); c < 4; c++ {
-				if dmask&(1<<c) != 0 && dstReg < 64 {
+				if dmask&(1<<c) != 0 && dstReg < maxV {
 					sb.WriteString(fmt.Sprintf(" v[%d]=asuint(_t.%c);", dstReg, chs[c]))
 					dstReg++
 				}
@@ -1003,16 +1157,16 @@ func lowerGFX10ToHLSL(gi GFX10Inst, isPS, isCS bool, inputs []SigElement, texIdx
 		v1 := (w1 >> 8) & 0xFF
 		v2 := (w1 >> 16) & 0xFF
 		v3 := (w1 >> 24) & 0xFF
-		if v0 >= 64 {
+		if v0 >= maxV {
 			v0 = 0
 		}
-		if v1 >= 64 {
+		if v1 >= maxV {
 			v1 = 0
 		}
-		if v2 >= 64 {
+		if v2 >= maxV {
 			v2 = 0
 		}
-		if v3 >= 64 {
+		if v3 >= maxV {
 			v3 = 0
 		}
 		var dstName string
