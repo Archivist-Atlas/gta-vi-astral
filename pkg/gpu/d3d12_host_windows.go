@@ -787,7 +787,10 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 					pso := d.HostPSO
 					if pso == 0 {
-						if hasRealPSO {
+						// Laisser passer les composites plein écran (3 sommets) lisant un RT offscreen hôte
+						// afin qu'ils atteignent le CopyResource vers le backbuffer même si leur PSO post-process est absent.
+						isOffscreenBlit := !d.Indexed && d.VertexCount == 3 && d.SRVGuestVA != 0 && h.RTCache[d.SRVGuestVA] != nil
+						if hasRealPSO && !isOffscreenBlit {
 							continue
 						}
 						pso = h.ReplayPSO

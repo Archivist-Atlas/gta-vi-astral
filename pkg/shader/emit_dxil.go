@@ -453,8 +453,8 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			res, isFloat = sh.UnaryF32(b, 21, aF), true
 		case 0x27: // v_log_f32
 			res, isFloat = sh.UnaryF32(b, 23, aF), true
-		case 0x2A, 0x2B: // v_rcp_f32 / v_rcp_iflag_f32
-			res, isFloat = m.Bin(b, dxil.Bin(5), oneF32, aF), true
+		case 0x2A, 0x2B: // v_rcp_f32 / v_rcp_iflag_f32 (LLVM FDiv = opcode 4)
+			res, isFloat = m.Bin(b, dxil.Bin(4), oneF32, aF), true
 		case 0x2E: // v_rsq_f32
 			res, isFloat = sh.UnaryF32(b, 25, aF), true
 		case 0x33: // v_sqrt_f32
@@ -465,10 +465,10 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			res, isFloat = sh.UnaryF32(b, 12, m.Bin(b, dxil.BinMul, aF, m.F32(6.2831855))), true
 		case 0x37: // v_not_b32
 			res = m.Bin(b, dxil.BinXor, aI, allOnes)
-		case 0x3A: // v_ffbh_u32 -> FirstBitHi (op=33)
-			res = sh.Op(b, "unary.i32", dxil.AttrReadNone, sh.T.I32, 33, aI)
-		case 0x3B: // v_ffbl_b32 -> FirstBitLo (op=32)
-			res = sh.Op(b, "unary.i32", dxil.AttrReadNone, sh.T.I32, 32, aI)
+		case 0x3A: // v_ffbh_u32 -> FirstBitHi (dx.op.unaryBits.i32, op=33)
+			res = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 33, aI)
+		case 0x3B: // v_ffbl_b32 -> FirstBitLo (dx.op.unaryBits.i32, op=32)
+			res = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 32, aI)
 		default:
 			return false
 		}

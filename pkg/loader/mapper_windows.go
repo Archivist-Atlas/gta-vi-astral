@@ -448,6 +448,18 @@ func installVEH(sess *LiveSession) {
 					return ^uintptr(0)
 				}
 			}
+			// Neutralise le watchdog GPU 30 s RAGE (mov dword ptr [0], 0x4D8BD421 = 11 octets, équivalent SCARLETT_NO_WATCHDOG=1)
+			if code == 0xC0000005 && ep.ContextRecord != 0 && ep.ExceptionRecord.NumberParameters >= 2 &&
+				ep.ExceptionRecord.ExceptionInformation[0] == 1 && ep.ExceptionRecord.ExceptionInformation[1] == 0 && addr > 0x10000 {
+				b := unsafe.Slice((*byte)(ptrFromAddr(addr)), 11)
+				if b[0] == 0xC7 && b[1] == 0x04 && b[2] == 0x25 && b[3] == 0x00 && b[4] == 0x00 && b[5] == 0x00 && b[6] == 0x00 &&
+					b[7] == 0x21 && b[8] == 0xD4 && b[9] == 0x8B && b[10] == 0x4D {
+					ripPtr := (*uint64)(ptrFromAddr(ep.ContextRecord + 0xF8))
+					*ripPtr += 11
+					slog.Warn("ASTRAL VEH: watchdog GPU 30s (0x4D8BD421) neutralisé — reprise")
+					return ^uintptr(0)
+				}
+			}
 			vehMu.RLock()
 			s := vehSession
 			vehMu.RUnlock()

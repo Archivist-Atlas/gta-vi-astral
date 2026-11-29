@@ -166,6 +166,9 @@ func (s *Shader) CreateHandleFromHeap(b int, index V, isSampler, nonUniform bool
 	} else {
 		s.Flags |= FlagResourceHeap
 	}
+	if propsWord0&0x1000 != 0 && (s.Stage == StageVS || s.Stage == StageGS || s.Stage == StageMS) {
+		s.Flags |= FlagUAVsEveryStage
+	}
 	raw := s.Op(b, "createHandleFromHeap", AttrReadNone, s.T.Handle, 218,
 		index, s.M.Bool(isSampler), s.M.Bool(nonUniform))
 	props := s.M.Aggregate(s.T.Props, []V{s.M.I32(propsWord0), s.M.I32(propsWord1)})

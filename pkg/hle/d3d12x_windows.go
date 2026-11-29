@@ -1264,7 +1264,10 @@ func newD3D12XDevice() uintptr {
 						)
 						return
 					} else if cerr != nil {
-						slog.Debug("DXIL SM 6.6 rejeté, repli HLSL", "pso", fmt.Sprintf("0x%X", psoObj), "err", cerr)
+						slog.Warn("DXIL SM 6.6 rejeté, repli HLSL", "pso", fmt.Sprintf("0x%X", psoObj),
+							"vs", fmt.Sprintf("%d/%d", vsDX.LoweredInsts, vsDX.TotalInsts),
+							"ps", fmt.Sprintf("%d/%d", psDX.LoweredInsts, psDX.TotalInsts),
+							"err", cerr)
 					}
 				}
 			}
