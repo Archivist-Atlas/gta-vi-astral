@@ -93,8 +93,9 @@ const (
 	idBtnCensus  = 1005
 	idBtnShaders = 1006
 	idBtnMap     = 1007
-	idBtnConfig  = 1008
-	idBtnClear   = 1009
+	idBtnConfig    = 1008
+	idBtnClear     = 1009
+	idBtnResetSave = 1010
 )
 
 type guiWndClassExW struct {
@@ -503,6 +504,7 @@ func (a *guiApp) buildControls(hInst uintptr) {
 
 	// Journal en direct
 	_ = createCtrl(a.hwnd, hInst, "STATIC", "Journal d'exécution :", wsChild|wsVisible, 24, 320, 300, 20, 0, a.fontSub)
+	_ = createCtrl(a.hwnd, hInst, "BUTTON", "Supprimer sauvegarde profil", wsChild|wsVisible|wsTabStop|bsPush, 496, 316, 224, 24, idBtnResetSave, a.fontSub)
 	_ = createCtrl(a.hwnd, hInst, "BUTTON", "Effacer", wsChild|wsVisible|wsTabStop|bsPush, 730, 316, 90, 24, idBtnClear, a.fontSub)
 	a.edtLog = createCtrl(a.hwnd, hInst, "EDIT", "", wsChild|wsVisible|wsBorder|wsVScroll|esMulti|esAutoVScr|esReadOnly, 24, 344, 796, 252, 0, a.fontMono)
 }
@@ -544,7 +546,29 @@ func (a *guiApp) onCommand(id uint16) {
 		a.runToolAsync("Configuration active", "config")
 	case idBtnClear:
 		setText(a.edtLog, "")
+	case idBtnResetSave:
+		a.resetProfileSave()
 	}
+}
+
+func (a *guiApp) resetProfileSave() {
+	a.mu.Lock()
+	running := a.gameCmd != nil
+	a.mu.Unlock()
+	if running {
+		a.appendLog("⚠ Arrêtez d'abord GTA VI avant de supprimer la sauvegarde de profil.\r\n")
+		return
+	}
+	saveDir := filepath.Join(core.DefaultConfig().Paths.OverlayDir, "saves")
+	if _, err := os.Stat(saveDir); os.IsNotExist(err) {
+		a.appendLog("ℹ Aucune sauvegarde de profil trouvée (" + saveDir + ").\r\n")
+		return
+	}
+	if err := os.RemoveAll(saveDir); err != nil {
+		a.appendLog("❌ Erreur lors de la suppression de la sauvegarde : " + err.Error() + "\r\n")
+		return
+	}
+	a.appendLog("✓ Sauvegarde de profil supprimée (" + saveDir + ") — les menus de premier lancement (luminosité, mentions légales…) réapparaîtront au prochain démarrage.\r\n")
 }
 
 func (a *guiApp) ensureGameDir() bool {
