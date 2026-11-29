@@ -1664,7 +1664,6 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[48] = cbListSetVB               // IASetVertexBuffers (Xbox #48 = PC #44)
 	cmdListSlots[50] = cbListSetRTVs             // OMSetRenderTargets (Xbox #50 = PC #46)
 	cmdListSlots[52] = cbListClearRTV            // ClearRenderTargetView (Xbox slot 52 = PC slot 48)
-	cmdListSlots[59] = cbListExecuteIndirect     // ExecuteIndirect (2020, 0x1D8)
 	cmdListSlots[60] = cbListCopyMem             // CopyMemoryToMemoryX (2020, 0x1E0)
 	cmdListSlots[61] = cbListExecuteIndirect     // ExecuteIndirect (2026 +2, 0x1E8)
 	cmdListSlots[62] = cbListCopyMem             // CopyMemoryToMemoryX (2026 +2, 0x1F0)

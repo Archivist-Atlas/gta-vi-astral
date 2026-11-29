@@ -477,7 +477,7 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 				}
 				pages, hasZero := readPages()
 				if hasZero {
-					deadline := time.Now().Add(100 * time.Millisecond)
+					deadline := time.Now().Add(12 * time.Millisecond)
 					for hasZero && time.Now().Before(deadline) {
 						time.Sleep(2 * time.Millisecond)
 						pages, hasZero = readPages()
@@ -504,23 +504,33 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 	runBatch := func(cmds []dsPendingCmd) {
 		t0 := time.Now()
 		// Exécute les lots consécutifs de lectures indépendantes en parallèle entre barrières Status/Signal
-		// (limité à 4 workers pour ne jamais affamer le décodeur vidéo Bink2 4K ou le thread de rendu).
+		// (4 workers pendant la vidéo d'intro pour garder Bink2 fluide, 8 workers pour le streaming monde).
 		workers := runtime.GOMAXPROCS(0)
-		if workers > 4 {
-			workers = 4
+		maxW := 8
+		if ds.readCount.Load() < 22000 {
+			maxW = 4
+		}
+		if workers > maxW {
+			workers = maxW
 		}
 		batchHR := uint32(hresultOK)
 		for i := 0; i < len(cmds); {
 			if cmds[i].kind == dsCmdRead {
-				j := i
-				canPar := true
-				for j < len(cmds) && cmds[j].kind == dsCmdRead {
-					if cmds[j].srcSize > cmds[j].dstSize {
-						canPar = false
+				// Si cette commande est une lecture multi-pages (srcSize > dstSize), l'exécuter seule
+				// pour préserver l'ordre du cache de continuation, sans casser le parallélisme du reste du lot !
+				if cmds[i].srcSize > cmds[i].dstSize {
+					hr := execDSReq(cmds[i])
+					if batchHR == uint32(hresultOK) && hr != uint32(hresultOK) {
+						batchHR = hr
 					}
+					i++
+					continue
+				}
+				j := i
+				for j < len(cmds) && cmds[j].kind == dsCmdRead && cmds[j].srcSize <= cmds[j].dstSize {
 					j++
 				}
-				if canPar && j-i >= 4 && workers > 1 {
+				if j-i >= 4 && workers > 1 {
 					batch := cmds[i:j]
 					hrs := make([]uint32, len(batch))
 					var nextIdx atomic.Int32
