@@ -296,6 +296,11 @@ func CompileHLSL(source, entryPoint, target string) ([]byte, error) {
 	if cached, ok := globalShaderCache.Get(cacheKey); ok {
 		return cached, nil
 	}
+	if len(source) > 160_000 {
+		// Au-delà de ~160 Kio d'HLSL (3 000+ instructions RDNA2 + 256 VGPRs), FXC (d3dcompiler_47.dll)
+		// déborde sa pile Windows de 1 Mio (0xC00000FD) et tue silencieusement le processus.
+		return nil, fmt.Errorf("D3DCompile(%s/%s) ignoré : HLSL trop volumineux pour FXC (%d octets)", entryPoint, target, len(source))
+	}
 	if err := procD3DCompile.Find(); err != nil {
 		return nil, fmt.Errorf("d3dcompiler_47.dll indisponible : %w", err)
 	}
