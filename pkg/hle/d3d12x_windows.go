@@ -182,15 +182,22 @@ type d3d12xState struct {
 	dxbcBlobs       map[[16]byte][]byte
 	activeHostPSO   uintptr
 	activeHostCSPSO uintptr
-	activeVBVA      uintptr
-	activeVBSize    uint32
-	activeVBStride  uint32
-	activeIBVA      uintptr
-	activeIBSize    uint32
-	activeIBFormat  uint32
-	activeTopology  uint32
-	activeRTVCount  uint32
-	activeRTVVA     uint64
+	activeVBVA        uintptr
+	activeVBSize      uint32
+	activeVBStride    uint32
+	activeExtraVBs    [3]struct {
+		va     uintptr
+		size   uint32
+		stride uint32
+	}
+	activeIBVA        uintptr
+	activeIBSize      uint32
+	activeIBFormat    uint32
+	activeTopology    uint32
+	activeRTVCount    uint32
+	activeRTVVA       uint64
+	activeExtraRTVVAs [3]uint64
+	activeHasDSV      bool
 	activeRootVA     uintptr
 	activeRootSize   uint32
 	activeCSRootVA   uintptr
@@ -797,18 +804,21 @@ func newD3D12XDevice() uintptr {
 		st.mu.Lock()
 		if len(st.listDraws[cmdList]) < 512 {
 			pass := gpu.HostDrawPass{
-				Indexed:       indexed,
-				Topology:      st.activeTopology,
-				VertexCount:   count,
-				InstanceCount: instCount,
-				StartVertex:   startLoc,
-				BaseVertex:    baseVtx,
-				StartInstance: startInst,
-				HostPSO:       st.activeHostPSO,
-				TargetVA:      st.activeRTVVA,
-				SRVGuestVA:    st.activeSRVVA,
-				VBStride:      st.activeVBStride,
-				IBFormat:      st.activeIBFormat,
+				HasDSV:         st.activeHasDSV,
+				Indexed:        indexed,
+				Topology:       st.activeTopology,
+				VertexCount:    count,
+				InstanceCount:  instCount,
+				StartVertex:    startLoc,
+				BaseVertex:     baseVtx,
+				StartInstance:  startInst,
+				HostPSO:        st.activeHostPSO,
+				TargetVA:       st.activeRTVVA,
+				ExtraTargetVAs: st.activeExtraRTVVAs,
+				NumTargets:     st.activeRTVCount,
+				SRVGuestVA:     st.activeSRVVA,
+				VBStride:       st.activeVBStride,
+				IBFormat:       st.activeIBFormat,
 			}
 			var ibElemSize uint32 = 2
 			if st.activeIBFormat == 42 { // DXGI_FORMAT_R32_UINT
@@ -875,6 +885,20 @@ func newD3D12XDevice() uintptr {
 				}
 				pass.VBData = make([]byte, cpLen)
 				copy(pass.VBData, unsafe.Slice((*byte)(osPtr(st.activeVBVA)), cpLen))
+			}
+			for evbIdx := 0; evbIdx < 3; evbIdx++ {
+				ev := st.activeExtraVBs[evbIdx]
+				if ev.va >= 0x10000 && ev.size > 0 && ev.stride > 0 {
+					ecp := ev.size
+					if ecp > (256 << 10) {
+						ecp = 256 << 10
+					}
+					if isGuestReadable(ev.va, uint64(ecp)) {
+						eb := make([]byte, ecp)
+						copy(eb, unsafe.Slice((*byte)(osPtr(ev.va)), ecp))
+						pass.ExtraVBs[evbIdx] = gpu.HostVBSlice{Data: eb, Stride: ev.stride}
+					}
+				}
 			}
 			readCB := func(slot uint32) []byte {
 				cbVA := st.activeRootVA
@@ -1354,21 +1378,39 @@ func newD3D12XDevice() uintptr {
 	})
 	cbListSetVB := syscall.NewCallback(func(this, startSlot, numViews, viewsPtr uintptr) uintptr {
 		c := listSlotHits[48].Add(1)
-		if uint32(numViews) > 0 && viewsPtr >= 0x10000 {
-			// D3D12_VERTEX_BUFFER_VIEW : { BufferLocation u64 (+0), SizeInBytes u32 (+8), StrideInBytes u32 (+12) }
-			loc := *(*uint64)(osPtr(viewsPtr + 0))
-			sz := *(*uint32)(osPtr(viewsPtr + 8))
-			stride := *(*uint32)(osPtr(viewsPtr + 12))
-			if loc >= 0x10000 && loc < 0x800000000000 && sz > 0 && stride > 0 {
-				st.mu.Lock()
-				st.activeVBVA = uintptr(loc)
-				st.activeVBSize = sz
-				st.activeVBStride = stride
-				st.mu.Unlock()
+		nv := uint32(numViews)
+		ss := uint32(startSlot)
+		if nv > 0 && nv <= 16 && viewsPtr >= 0x10000 {
+			// D3D12_VERTEX_BUFFER_VIEW (16 octets) : { BufferLocation u64 (+0), SizeInBytes u32 (+8), StrideInBytes u32 (+12) }
+			st.mu.Lock()
+			for i := uint32(0); i < nv; i++ {
+				slot := ss + i
+				vp := viewsPtr + uintptr(i)*16
+				loc := *(*uint64)(osPtr(vp + 0))
+				sz := *(*uint32)(osPtr(vp + 8))
+				stride := *(*uint32)(osPtr(vp + 12))
+				if slot == 0 {
+					if loc >= 0x10000 && loc < 0x800000000000 && sz > 0 && stride > 0 {
+						st.activeVBVA = uintptr(loc)
+						st.activeVBSize = sz
+						st.activeVBStride = stride
+					}
+					if gpuTrace && c <= 8 {
+						slog.Info("GPU_TRACE IASetVertexBuffers", "n", c, "slot", slot, "views", nv, "va", fmt.Sprintf("0x%X", loc), "size", sz, "stride", stride)
+					}
+				} else if slot >= 1 && slot <= 3 {
+					if loc >= 0x10000 && loc < 0x800000000000 && sz > 0 && stride > 0 {
+						st.activeExtraVBs[slot-1].va = uintptr(loc)
+						st.activeExtraVBs[slot-1].size = sz
+						st.activeExtraVBs[slot-1].stride = stride
+					} else {
+						st.activeExtraVBs[slot-1].va = 0
+						st.activeExtraVBs[slot-1].size = 0
+						st.activeExtraVBs[slot-1].stride = 0
+					}
+				}
 			}
-			if gpuTrace && c <= 8 {
-				slog.Info("GPU_TRACE IASetVertexBuffers", "n", c, "slot", uint32(startSlot), "views", uint32(numViews), "va", fmt.Sprintf("0x%X", loc), "size", sz, "stride", stride)
-			}
+			st.mu.Unlock()
 		}
 		return 0
 	})
@@ -1397,30 +1439,49 @@ func newD3D12XDevice() uintptr {
 	})
 	cbListSetRTVs := syscall.NewCallback(func(this, numRTVs, rtvsPtr, single, dsvPtr uintptr) uintptr {
 		listSlotHits[50].Add(1)
-		var rtvVA uint64
-		if uint32(numRTVs) > 0 && rtvsPtr >= 0x10000 && rtvsPtr < 0x800000000000 {
-			rtvHandle := *(*uintptr)(osPtr(rtvsPtr))
-			var res uintptr
+		nr := uint32(numRTVs)
+		hasDSV := dsvPtr >= 0x10000 && dsvPtr < 0x800000000000
+		if nr > 0 && nr <= 8 && rtvsPtr >= 0x10000 && rtvsPtr < 0x800000000000 {
 			st.mu.Lock()
-			if r, ok := st.rtvResources[rtvHandle]; ok {
-				res = r
-			} else if rtvHandle >= 0x10000 && rtvHandle < 0x800000000000 && *(*uint32)(osPtr(rtvHandle)) == 0x52545631 {
-				res = *(*uintptr)(osPtr(rtvHandle + 8))
+			resolveRTV := func(h uintptr) uint64 {
+				var res uintptr
+				if r, ok := st.rtvResources[h]; ok {
+					res = r
+				} else if h >= 0x10000 && h < 0x800000000000 && *(*uint32)(osPtr(h)) == 0x52545631 {
+					res = *(*uintptr)(osPtr(h + 8))
+				}
+				if res != 0 {
+					return st.resGPUAddrs[res]
+				}
+				return 0
 			}
-			if res != 0 {
-				rtvVA = st.resGPUAddrs[res]
+			baseH := *(*uintptr)(osPtr(rtvsPtr))
+			var vas [4]uint64
+			for i := uint32(0); i < nr && i < 4; i++ {
+				var h uintptr
+				if single != 0 {
+					h = baseH + uintptr(i)*32
+				} else {
+					h = *(*uintptr)(osPtr(rtvsPtr + uintptr(i)*8))
+				}
+				va := resolveRTV(h)
+				vas[i] = va
+				if va != 0 {
+					st.rtvSeenVAs[va] = true
+				}
 			}
-			st.activeRTVCount = uint32(numRTVs)
-			st.activeRTVVA = rtvVA
-			if rtvVA != 0 {
-				st.rtvSeenVAs[rtvVA] = true
-			}
+			st.activeRTVCount = nr
+			st.activeRTVVA = vas[0]
+			st.activeExtraRTVVAs = [3]uint64{vas[1], vas[2], vas[3]}
+			st.activeHasDSV = hasDSV
 			st.mu.Unlock()
 			return 0
 		}
 		st.mu.Lock()
-		st.activeRTVCount = uint32(numRTVs)
+		st.activeRTVCount = nr
 		st.activeRTVVA = 0
+		st.activeExtraRTVVAs = [3]uint64{}
+		st.activeHasDSV = hasDSV
 		st.mu.Unlock()
 		return 0
 	})

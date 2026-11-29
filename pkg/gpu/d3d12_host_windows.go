@@ -98,6 +98,9 @@ type HostD3D12 struct {
 	RTVHeap      uintptr
 	RTVStart     uintptr
 	RTVStride    uintptr
+	DSVHeap      uintptr
+	DSVCPU       uintptr
+	DepthTex     uintptr
 	BackBuffers  [2]uintptr
 	CmdAlloc     uintptr
 	CmdList      uintptr
@@ -358,6 +361,41 @@ func (h *HostD3D12) initPresentPipeline() {
 		h.BackBuffers[i] = bb
 		// ID3D12Device::CreateRenderTargetView (slot 20)
 		_ = comCall(h.Device, 20, bb, 0, h.RTVStart+i*h.RTVStride)
+	}
+
+	// 1b. Heap DSV + Texture Depth/Stencil D32_FLOAT (Reverse-Z par défaut pour RAGE 9)
+	dsvHeapDesc := d3d12DescriptorHeapDesc{Type: 3 /* DSV */, NumDescriptors: 1}
+	if int32(comCall(h.Device, 14, uintptr(unsafe.Pointer(&dsvHeapDesc)), uintptr(unsafe.Pointer(&guidID3D12DescriptorHeap[0])), uintptr(unsafe.Pointer(&h.DSVHeap)))) >= 0 && h.DSVHeap != 0 {
+		var dsvStart uintptr
+		retDSV := comCall(h.DSVHeap, 9, uintptr(unsafe.Pointer(&dsvStart)))
+		if dsvStart == 0 {
+			dsvStart = retDSV
+		}
+		h.DSVCPU = dsvStart
+		defHeap := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
+		depthDesc := d3d12ResourceDesc{
+			Dimension:        3, // TEXTURE2D
+			Width:            uint64(h.Width),
+			Height:           h.Height,
+			DepthOrArraySize: 1,
+			MipLevels:        1,
+			Format:           40, // DXGI_FORMAT_D32_FLOAT
+			SampleCount:      1,
+			Layout:           0, // UNKNOWN
+			Flags:            0x2, // D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+		}
+		type d3d12ClearValueDS struct {
+			Format  uint32
+			Depth   float32
+			Stencil uint8
+			_pad    [11]byte
+		}
+		optClr := d3d12ClearValueDS{Format: 40, Depth: 0.0, Stencil: 0}
+		if int32(comCall(h.Device, 27, uintptr(unsafe.Pointer(&defHeap)), 0, uintptr(unsafe.Pointer(&depthDesc)), 0x10 /* DEPTH_WRITE */, uintptr(unsafe.Pointer(&optClr)), uintptr(unsafe.Pointer(&guidID3D12Resource[0])), uintptr(unsafe.Pointer(&h.DepthTex)))) >= 0 && h.DepthTex != 0 {
+			// ID3D12Device::CreateDepthStencilView (slot 21)
+			_ = comCall(h.Device, 21, h.DepthTex, 0, h.DSVCPU)
+			slog.Info("Host D3D12 DepthStencilView D32_FLOAT initialisé", "w", h.Width, "h", h.Height)
+		}
 	}
 
 	// 2. CommandAllocator + CommandList (fermée au repos)
@@ -704,11 +742,15 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				// N'active les RenderTargets offscreen que si des backbuffers swapchain sont connus
 				useOffscreenRT := len(h.PresentVAs) > 0 && (hasPresentTarget || skipHostPresent)
 				curRTV := rtv
+				curRTVCount := uint32(1)
 				curTargetVA := uint64(0)
 				vbOff := uint64(0)
 				ibOff := uint64(0)
 				yuvRenderedThisFrame := false
 				for idxPass, d := range draws {
+					if d.IsDepthClear {
+						continue
+					}
 					if d.IsClear {
 						if useOffscreenRT && d.TargetVA != 0 && !isBackbuffer(d.TargetVA) {
 							if rt := h.ensureHostRT(d.TargetVA); rt != nil {
@@ -737,34 +779,56 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						}
 						pso = h.ReplayPSO
 					}
-					// 1. Sélection de la cible RTV (backbuffer swapchain ou RenderTarget offscreen)
-					wantRTV := rtv
+					// 1. Sélection des cibles RTV (backbuffer swapchain ou 1..4 RenderTargets offscreen MRT)
+					var wantRTVs [4]uintptr
+					wantRTVs[0] = rtv
+					wantRTVCount := uint32(1)
 					wantTargetVA := uint64(0)
 					if useOffscreenRT && !isBackbuffer(d.TargetVA) {
-						if rt := h.ensureHostRT(d.TargetVA); rt != nil {
+						prepRT := func(va uint64) uintptr {
+							if va == 0 || isBackbuffer(va) {
+								return 0
+							}
+							rt := h.ensureHostRT(va)
+							if rt == nil {
+								return 0
+							}
 							if rt.state != 0x4 {
 								if h.SRVGPUStart != 0 {
-									_ = comCall(h.CmdList, 32, 1, h.SRVGPUStart) // Détache le SRV avant transition -> RENDER_TARGET
+									_ = comCall(h.CmdList, 32, 1, h.SRVGPUStart)
 								}
 								br := d3d12ResourceBarrier{Resource: rt.res, Subresource: 0xFFFFFFFF, StateBefore: rt.state, StateAfter: 0x4 /* RENDER_TARGET */}
 								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br)))
 								rt.state = 0x4
 							}
-							// Ne jamais effacer un RT offscreen en début de batch PresentX (cela effacerait
-							// l'image de la trame N-1 avant son composite !). Uniquement à la toute 1re création
-							// ou sur un vrai ClearRenderTargetView enregistré dans l'ordre du jeu.
 							if !rt.initClear {
 								zeroClr := [4]float32{0, 0, 0, 0}
 								_ = comCall(h.CmdList, 48, rt.rtvCPU, uintptr(unsafe.Pointer(&zeroClr[0])), 0, 0)
 								rt.initClear = true
 							}
-							wantRTV = rt.rtvCPU
+							return rt.rtvCPU
+						}
+						if r0 := prepRT(d.TargetVA); r0 != 0 {
+							wantRTVs[0] = r0
 							wantTargetVA = d.TargetVA
+							if d.NumTargets > 1 {
+								for mi := uint32(1); mi < d.NumTargets && mi < 4; mi++ {
+									if rExtra := prepRT(d.ExtraTargetVAs[mi-1]); rExtra != 0 {
+										wantRTVs[wantRTVCount] = rExtra
+										wantRTVCount++
+									}
+								}
+							}
 						}
 					}
-					if wantRTV != curRTV {
-						_ = comCall(h.CmdList, 46, 1, uintptr(unsafe.Pointer(&wantRTV)), 0, 0) // OMSetRenderTargets
-						curRTV = wantRTV
+					if wantRTVs[0] != curRTV || wantRTVCount != curRTVCount {
+						var dsvArg uintptr
+						if d.HasDSV && h.DSVCPU != 0 && wantTargetVA != 0 {
+							dsvArg = uintptr(unsafe.Pointer(&h.DSVCPU))
+						}
+						_ = comCall(h.CmdList, 46, uintptr(wantRTVCount), uintptr(unsafe.Pointer(&wantRTVs[0])), 0, dsvArg) // OMSetRenderTargets
+						curRTV = wantRTVs[0]
+						curRTVCount = wantRTVCount
 						curTargetVA = wantTargetVA
 					}
 					// 2. Liaison du SRV t0 : priorité au RenderTarget offscreen hôte si SRVGuestVA correspond !
@@ -1027,6 +1091,24 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							// ID3D12GraphicsCommandList::IASetVertexBuffers (slot 44)
 							_ = comCall(h.CmdList, 44, 0, 1, uintptr(unsafe.Pointer(&vbv)))
 							vbOff = (vbOff + nBytes + 255) &^ 255
+						}
+					}
+					// Upload Vertex Buffers supplémentaires (slots 1..3 pour maillages 3D multi-flux)
+					for evbIdx := 0; evbIdx < 3; evbIdx++ {
+						evb := d.ExtraVBs[evbIdx]
+						if len(evb.Data) > 0 && evb.Stride > 0 && h.UploadVBPtr != 0 && h.UploadVBGPU != 0 {
+							nBytes := uint64(len(evb.Data))
+							if vbOff+nBytes <= (32 << 20) {
+								dstVB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadVBPtr))), 32<<20)[vbOff : vbOff+nBytes]
+								copy(dstVB, evb.Data)
+								vbv := d3d12VertexBufferView{
+									BufferLocation: h.UploadVBGPU + vbOff,
+									SizeInBytes:    uint32(nBytes),
+									StrideInBytes:  evb.Stride,
+								}
+								_ = comCall(h.CmdList, 44, uintptr(1+evbIdx), 1, uintptr(unsafe.Pointer(&vbv)))
+								vbOff = (vbOff + nBytes + 255) &^ 255
+							}
 						}
 					}
 					if d.Indexed && len(d.IBData) > 0 && h.UploadIBPtr != 0 && h.UploadIBGPU != 0 {

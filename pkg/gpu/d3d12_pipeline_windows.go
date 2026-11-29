@@ -44,31 +44,43 @@ type HostTextureUpload struct {
 	Pixels    []byte
 }
 
+// HostVBSlice représente un Vertex Buffer supplémentaire (slots 1..3) pour les maillages 3D.
+type HostVBSlice struct {
+	Data   []byte
+	Stride uint32
+}
+
 // HostDrawPass décrit un appel DrawInstanced ou DrawIndexedInstanced rejoué sur le GPU hôte.
 type HostDrawPass struct {
-	IsClear       bool
-	ClearColor    [4]float32
-	Indexed       bool
-	Topology      uint32 // 4=TRIANGLELIST, 5=TRIANGLESTRIP, 17/32=Xbox RECTLIST
-	VertexCount   uint32 // VertexCountPerInstance ou IndexCountPerInstance
-	InstanceCount uint32
-	StartVertex   uint32 // StartVertexLocation ou StartIndexLocation
-	BaseVertex    int32
-	StartInstance uint32
-	PassIndex     uint32
-	FrameNumber   uint32
-	HostPSO       uintptr
-	TargetVA      uint64 // Adresse GPU invitée du RenderTarget (0 ou presentVA = backbuffer)
+	IsClear          bool
+	IsDepthClear     bool
+	ClearColor       [4]float32
+	ClearDepth       float32
+	HasDSV           bool
+	Indexed          bool
+	Topology         uint32 // 4=TRIANGLELIST, 5=TRIANGLESTRIP, 17/32=Xbox RECTLIST
+	VertexCount      uint32 // VertexCountPerInstance ou IndexCountPerInstance
+	InstanceCount    uint32
+	StartVertex      uint32 // StartVertexLocation ou StartIndexLocation
+	BaseVertex       int32
+	StartInstance    uint32
+	PassIndex        uint32
+	FrameNumber      uint32
+	HostPSO          uintptr
+	TargetVA         uint64 // Adresse GPU invitée du RenderTarget 0 (0 ou presentVA = backbuffer)
+	ExtraTargetVAs   [3]uint64
+	NumTargets       uint32 // Nombre de RTV actifs (1..4 pour MRT G-Buffer)
 	SRVGuestVA       uint64 // Adresse GPU invitée du SRV t0 (pour liaison directe RenderTarget -> SRV)
 	ExtraSRVGuestVAs [3]uint64
 	VBData           []byte
-	VBStride      uint32
-	IBData        []byte
-	IBFormat      uint32 // 57 = R16_UINT, 42 = R32_UINT
-	CBData        []byte
-	PSCBData      []byte
-	SRVTex        *HostTextureUpload
-	ExtraSRVs     [3]*HostTextureUpload
+	VBStride         uint32
+	ExtraVBs         [3]HostVBSlice
+	IBData           []byte
+	IBFormat         uint32 // 57 = R16_UINT, 42 = R32_UINT
+	CBData           []byte
+	PSCBData         []byte
+	SRVTex           *HostTextureUpload
+	ExtraSRVs        [3]*HostTextureUpload
 }
 
 type hostRTEntry struct {
@@ -277,8 +289,13 @@ type d3d12Rect struct {
 	Bottom int32
 }
 
-// CompileHLSL compile un shader HLSL en bytecode DXBC via d3dcompiler_47.dll (natif Windows).
+// CompileHLSL compile un shader HLSL en bytecode DXBC via d3dcompiler_47.dll (natif Windows)
+// avec cache disque persistant SHA-256 pour éviter toute recompilation au relancement.
 func CompileHLSL(source, entryPoint, target string) ([]byte, error) {
+	cacheKey := shaderCacheKey(source, entryPoint, target)
+	if cached, ok := globalShaderCache.Get(cacheKey); ok {
+		return cached, nil
+	}
 	if err := procD3DCompile.Find(); err != nil {
 		return nil, fmt.Errorf("d3dcompiler_47.dll indisponible : %w", err)
 	}
@@ -327,6 +344,7 @@ func CompileHLSL(source, entryPoint, target string) ([]byte, error) {
 	sz := comCall(codeBlob, 4)
 	out := make([]byte, sz)
 	copy(out, unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&ptr))), sz))
+	globalShaderCache.Put(cacheKey, out)
 	return out, nil
 }
 
