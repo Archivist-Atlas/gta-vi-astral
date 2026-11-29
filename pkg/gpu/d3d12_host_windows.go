@@ -581,17 +581,15 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				srcH = h.Height
 				srcPitch = h.Width * 4
 			}
-		} else if h.introReached && worldLoadingActive.Load() && len(srcRGBA) == 0 && h.UploadBuf != 0 && h.UploadPtr != 0 {
-			if realDraws < 8 {
-				worldLoadingEntered.Store(true)
-			}
-			if worldLoadingEntered.Load() {
-				if wl := h.renderWorldLoadingRGBA(); len(wl) > 0 {
-					srcRGBA = wl
-					srcW = h.Width
-					srcH = h.Height
-					srcPitch = h.Width * 4
-				}
+		} else if h.introReached && worldLoadingActive.Load() && realDraws < 8 && len(srcRGBA) == 0 && h.UploadBuf != 0 && h.UploadPtr != 0 {
+			// N'afficher l'écran de chargement Astral que sur les trames réellement vides (< 8 draws) :
+			// dès que le jeu dessine ses artworks de chargement (11-13 draws) ou la scène 3D, le laisser s'afficher !
+			worldLoadingEntered.Store(true)
+			if wl := h.renderWorldLoadingRGBA(); len(wl) > 0 {
+				srcRGBA = wl
+				srcW = h.Width
+				srcH = h.Height
+				srcPitch = h.Width * 4
 			}
 		}
 
