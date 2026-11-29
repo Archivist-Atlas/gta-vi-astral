@@ -510,15 +510,19 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		batchHR := uint32(hresultOK)
 		for i := 0; i < len(cmds); {
 			if cmds[i].kind == dsCmdRead {
-				j := i
-				canPar := true
-				for j < len(cmds) && cmds[j].kind == dsCmdRead {
-					if cmds[j].srcSize > cmds[j].dstSize {
-						canPar = false
+				if cmds[i].srcSize > cmds[i].dstSize {
+					hr := execDSReq(cmds[i])
+					if batchHR == uint32(hresultOK) && hr != uint32(hresultOK) {
+						batchHR = hr
 					}
+					i++
+					continue
+				}
+				j := i
+				for j < len(cmds) && cmds[j].kind == dsCmdRead && cmds[j].srcSize <= cmds[j].dstSize {
 					j++
 				}
-				if canPar && j-i >= 4 && workers > 1 {
+				if j-i >= 4 && workers > 1 {
 					batch := cmds[i:j]
 					hrs := make([]uint32, len(batch))
 					var nextIdx atomic.Int32
