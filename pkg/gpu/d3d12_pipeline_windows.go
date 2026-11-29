@@ -584,6 +584,21 @@ func CompileHostPSOWithBlend(vsHLSL, vsEntry, psHLSL, psEntry string, inputElems
 	return h.CompileGraphicsPSOWithBlend(vsHLSL, vsEntry, psHLSL, psEntry, inputElems, blend)
 }
 
+// CreateHostPSOFromDXIL crée un ID3D12PipelineState matériel directement depuis nos bytecodes DXIL SM 6.6 pur Go,
+// sans jamais appeler FXC (d3dcompiler_47.dll) ni DXC (dxcompiler.dll).
+func CreateHostPSOFromDXIL(vsBC, psBC []byte, inputElems []HostInputElement, blend *HostBlendState) (uintptr, error) {
+	hostMu.Lock()
+	h := hostInstance
+	hostMu.Unlock()
+	if h == nil || h.Device == 0 || h.ReplayRootSig == 0 {
+		return 0, fmt.Errorf("HostD3D12 inactif")
+	}
+	if len(vsBC) == 0 || len(psBC) == 0 {
+		return 0, fmt.Errorf("bytecode DXIL vide")
+	}
+	return h.createGraphicsPSOFromDXBC(vsBC, psBC, inputElems, blend)
+}
+
 // initReplayPipeline crée la RootSignature hôte (b0 16 uints + t0 SRV + s0 static sampler),
 // un heap SRV shader-visible avec descripteur 2D par défaut, et le PSO plein écran de repli.
 func (h *HostD3D12) initReplayPipeline() {
@@ -631,7 +646,7 @@ func (h *HostD3D12) initReplayPipeline() {
 		Parameters:        uintptr(unsafe.Pointer(&params[0])),
 		NumStaticSamplers: 1,
 		StaticSamplers:    uintptr(unsafe.Pointer(&sampler)),
-		Flags:             1, // D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+		Flags:             1 | 0x400 | 0x800, // ALLOW_IA | CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | SAMPLER_HEAP_DIRECTLY_INDEXED (SM 6.6 Bindless)
 	}
 	var rsBlob, errBlob uintptr
 	hr, _, _ := procD3D12SerializeRootSig.Call(
@@ -640,6 +655,19 @@ func (h *HostD3D12) initReplayPipeline() {
 		uintptr(unsafe.Pointer(&rsBlob)),
 		uintptr(unsafe.Pointer(&errBlob)),
 	)
+	if int32(hr) < 0 || rsBlob == 0 {
+		if errBlob != 0 {
+			_ = comCall(errBlob, 2)
+			errBlob = 0
+		}
+		rsDesc.Flags = 1 // Repli SM 5.0 si le pilote ne supporte pas SM 6.6 Bindless
+		hr, _, _ = procD3D12SerializeRootSig.Call(
+			uintptr(unsafe.Pointer(&rsDesc)),
+			1,
+			uintptr(unsafe.Pointer(&rsBlob)),
+			uintptr(unsafe.Pointer(&errBlob)),
+		)
+	}
 	if errBlob != 0 {
 		_ = comCall(errBlob, 2)
 	}
@@ -687,6 +715,35 @@ func (h *HostD3D12) initReplayPipeline() {
 		}
 		// ID3D12Device::CreateShaderResourceView (slot 18) avec pResource=NULL (null descriptor D3D12 légal)
 		_ = comCall(h.Device, 18, 0, uintptr(unsafe.Pointer(&srvDesc)), cpuStart)
+	}
+
+	// Heap Sampler shader-visible (64 samplers : slot 0 = linéaire clamp pour SamplerDescriptorHeap[0] SM 6.6)
+	smpHeapDesc := d3d12DescriptorHeapDesc{Type: 1 /* SAMPLER */, NumDescriptors: 64, Flags: 1 /* SHADER_VISIBLE */}
+	if int32(comCall(h.Device, 14, uintptr(unsafe.Pointer(&smpHeapDesc)), uintptr(unsafe.Pointer(&guidID3D12DescriptorHeap[0])), uintptr(unsafe.Pointer(&h.SamplerHeap)))) >= 0 && h.SamplerHeap != 0 {
+		var smpCPU uintptr
+		retSmp := comCall(h.SamplerHeap, 9, uintptr(unsafe.Pointer(&smpCPU)))
+		if smpCPU == 0 {
+			smpCPU = retSmp
+		}
+		type d3d12SamplerDesc struct {
+			Filter         uint32
+			AddressU       uint32
+			AddressV       uint32
+			AddressW       uint32
+			MipLODBias     float32
+			MaxAnisotropy  uint32
+			ComparisonFunc uint32
+			BorderColor    [4]float32
+			MinLOD         float32
+			MaxLOD         float32
+		}
+		sd := d3d12SamplerDesc{
+			Filter: 0x15, AddressU: 3, AddressV: 3, AddressW: 3,
+			MaxAnisotropy: 1, ComparisonFunc: 8, MaxLOD: 3.402823466e+38,
+		}
+		// ID3D12Device::CreateSampler (slot 22)
+		_ = comCall(h.Device, 22, uintptr(unsafe.Pointer(&sd)), smpCPU)
+		slog.Info("Host D3D12 SamplerHeap SM 6.6 Bindless initialisé", "heap", fmt.Sprintf("0x%X", h.SamplerHeap))
 	}
 
 	const hlslSrc = `

@@ -1222,6 +1222,50 @@ func newD3D12XDevice() uintptr {
 			if err != nil || len(psProgs) == 0 {
 				return
 			}
+			// Pour les shaders 3D (après le boot UI > 5 000 draws), traduire directement RDNA2 -> DXIL SM 6.6
+			// en pur Go (SSA, ~2 ms/shader, zéro FXC/DXC, support 256 VGPRs & Bindless SM 6.6).
+			if !asyncLarge {
+				vsDX, verr := shader.EmitDXIL(vsC, vsProgs[0])
+				psDX, perr := shader.EmitDXIL(psC, psProgs[0])
+				if verr == nil && perr == nil && len(vsDX.Bytecode) > 0 && len(psDX.Bytecode) > 0 {
+					var dxElems []gpu.HostInputElement
+					if len(gp.inputElems) > 0 {
+						dxElems = gp.inputElems
+					} else {
+						for _, el := range vsDX.InputElements {
+							dxElems = append(dxElems, gpu.HostInputElement{
+								SemanticName:  el.SemanticName,
+								SemanticIndex: el.SemanticIndex,
+								Format:        el.DXGIFormat(),
+							})
+						}
+					}
+					if hPSO, cerr := gpu.CreateHostPSOFromDXIL(vsDX.Bytecode, psDX.Bytecode, dxElems, gp.blend); cerr == nil && hPSO != 0 {
+						st.mu.Lock()
+						gp.hostPSO = hPSO
+						gp.vsCBSlot = vsDX.CBDescriptorSlot
+						gp.psCBSlot = psDX.CBDescriptorSlot
+						gp.psSRVCount = len(psDX.SRVDescriptorSlots)
+						if gp.psSRVCount > 4 {
+							gp.psSRVCount = 4
+						}
+						for i := 0; i < gp.psSRVCount; i++ {
+							gp.psSRVSlots[i] = psDX.SRVDescriptorSlots[i]
+						}
+						st.mu.Unlock()
+						gpu.ReportWorldShaderCompiled()
+						slog.Info("PSO RDNA2->DXIL SM 6.6 pur Go compilé",
+							"guestPSO", fmt.Sprintf("0x%X", psoObj),
+							"hostPSO", fmt.Sprintf("0x%X", hPSO),
+							"vs", fmt.Sprintf("%d/%d ins (%dB)", vsDX.LoweredInsts, vsDX.TotalInsts, len(vsDX.Bytecode)),
+							"ps", fmt.Sprintf("%d/%d ins (%dB)", psDX.LoweredInsts, psDX.TotalInsts, len(psDX.Bytecode)),
+						)
+						return
+					} else if cerr != nil {
+						slog.Debug("DXIL SM 6.6 rejeté, repli HLSL", "pso", fmt.Sprintf("0x%X", psoObj), "err", cerr)
+					}
+				}
+			}
 			vsOut, err := shader.EmitHLSL(vsC, vsProgs[0])
 			if err != nil {
 				return

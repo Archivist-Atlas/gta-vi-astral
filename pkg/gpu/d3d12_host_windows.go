@@ -130,9 +130,10 @@ type HostD3D12 struct {
 	ComputeUAVBuf  uintptr
 	ComputeUAVGPU  uint64
 	SRVHeap        uintptr
-	SRVCPUStart   uintptr
-	SRVGPUStart   uintptr
-	SRVStride       uintptr
+	SRVCPUStart    uintptr
+	SRVGPUStart    uintptr
+	SRVStride      uintptr
+	SamplerHeap    uintptr
 	NextSRVSlot     uint32
 	NextRTVSlot     uint32
 	TexCache        map[uint64]*hostTexEntry
@@ -683,8 +684,13 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&sc)))        // RSSetScissorRects
 				_ = comCall(h.CmdList, 20, 4)                                      // IASetPrimitiveTopology(TRIANGLELIST)
 				if h.SRVHeap != 0 {
-					heaps := [1]uintptr{h.SRVHeap}
-					_ = comCall(h.CmdList, 28, 1, uintptr(unsafe.Pointer(&heaps[0]))) // SetDescriptorHeaps
+					if h.SamplerHeap != 0 {
+						heaps := [2]uintptr{h.SRVHeap, h.SamplerHeap}
+						_ = comCall(h.CmdList, 28, 2, uintptr(unsafe.Pointer(&heaps[0]))) // SetDescriptorHeaps (SRV + Sampler SM 6.6)
+					} else {
+						heaps := [1]uintptr{h.SRVHeap}
+						_ = comCall(h.CmdList, 28, 1, uintptr(unsafe.Pointer(&heaps[0]))) // SetDescriptorHeaps
+					}
 				}
 				_ = comCall(h.CmdList, 30, h.ReplayRootSig) // SetGraphicsRootSignature
 				if h.SRVGPUStart != 0 {
