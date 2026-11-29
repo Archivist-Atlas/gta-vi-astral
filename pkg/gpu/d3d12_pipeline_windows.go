@@ -292,10 +292,9 @@ type d3d12Rect struct {
 // CompileHLSL compile un shader HLSL en bytecode DXBC via d3dcompiler_47.dll (natif Windows)
 // avec cache disque persistant SHA-256 pour éviter toute recompilation au relancement.
 func CompileHLSL(source, entryPoint, target string) ([]byte, error) {
-	if len(source) > 65_000 {
-		// Au-delà de ~65 Kio d'HLSL non optimisé (~1 200+ instructions RDNA2 / 256 VGPRs),
-		// l'exécution sur le GPU hôte provoque des spills VRAM massifs (1,7 s/trame -> TDR/watchdog 30 s)
-		// et FXC risque un débordement de pile. On conserve tous les VS et PS 3D normaux.
+	if len(source) > 25_000 {
+		// Au-delà de ~25 Kio d'HLSL (avec jusqu'à 256 VGPRs), FXC (d3dcompiler_47.dll) peut prendre
+		// 7 à 30+ secondes par shader et bloquer la file de compilation. On garde tous les VS, UI et PS 3D légers.
 		return nil, fmt.Errorf("D3DCompile(%s/%s) ignoré : HLSL trop volumineux (%d octets)", entryPoint, target, len(source))
 	}
 	cacheKey := shaderCacheKey(source, entryPoint, target)

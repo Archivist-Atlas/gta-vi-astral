@@ -428,7 +428,7 @@ func newD3D12XDevice() uintptr {
 	})
 	var presents atomic.Uint64
 	var lastPresentNs, lastExecNs atomic.Int64
-	var inPresent, inExec atomic.Bool
+	var inPresent, inExec, inCreatePSO, inSetPSO, inIndirect atomic.Bool
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -456,6 +456,9 @@ func newD3D12XDevice() uintptr {
 					"execAgoMs", execAgoMs,
 					"inPresent", inPresent.Load(),
 					"inExec", inExec.Load(),
+					"inCreatePSO", inCreatePSO.Load(),
+					"inSetPSO", inSetPSO.Load(),
+					"inIndirect", inIndirect.Load(),
 					"execLists", st.execListsCount.Load(),
 					"draws", st.drawCalls.Load(),
 					"fenceWaiters", fwCount,
@@ -1331,6 +1334,8 @@ func newD3D12XDevice() uintptr {
 		}
 	}
 	cbListSetPSO := syscall.NewCallback(func(this, pso uintptr) uintptr {
+		inSetPSO.Store(true)
+		defer inSetPSO.Store(false)
 		listSlotHits[25].Add(1)
 		if pso != 0 {
 			st.mu.Lock()
@@ -1612,6 +1617,8 @@ func newD3D12XDevice() uintptr {
 	})
 	var indirectDrawOnce atomic.Bool
 	cbListExecuteIndirect := syscall.NewCallback(func(this, sig, maxCount, argBuf, argOff, countBuf, countOff uintptr) uintptr {
+		inIndirect.Store(true)
+		defer inIndirect.Store(false)
 		listSlotHits[61].Add(1)
 		st.mu.Lock()
 		cs, hasSig := st.cmdSigs[sig]
@@ -2168,6 +2175,8 @@ func newD3D12XDevice() uintptr {
 		return hresultOK
 	})
 	cbCreatePSOStream := syscall.NewCallback(func(this, streamDesc, iid, outPtr uintptr) uintptr {
+		inCreatePSO.Store(true)
+		defer inCreatePSO.Store(false)
 		psoObj := newPipelineState()
 		if outPtr != 0 {
 			*(*uintptr)(osPtr(outPtr)) = psoObj
