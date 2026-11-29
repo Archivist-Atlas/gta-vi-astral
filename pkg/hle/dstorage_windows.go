@@ -476,11 +476,12 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 					return out, hasZero
 				}
 				pages, hasZero := readPages()
-				if hasZero {
-					deadline := time.Now().Add(100 * time.Millisecond)
-					for hasZero && time.Now().Before(deadline) {
+				if hasZero && pages[0] == 0 {
+					// N'attend au maximum que 4 ms uniquement si la toute première page vaut 0
+					// (les pages finales à 0 sont des pages sparse volontaires — ne jamais dormir 100 ms dessus).
+					for retry := 0; retry < 2 && pages[0] == 0; retry++ {
 						time.Sleep(2 * time.Millisecond)
-						pages, hasZero = readPages()
+						pages, _ = readPages()
 					}
 				}
 				if xmemWritePhysical(pages, pageOff, dst[:written]) {
@@ -502,6 +503,7 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		return resHR
 	}
 	runBatch := func(cmds []dsPendingCmd) {
+		t0 := time.Now()
 		// Exécute les lots consécutifs de lectures indépendantes en parallèle entre barrières Status/Signal
 		workers := runtime.GOMAXPROCS(0)
 		if workers > 8 {
@@ -588,6 +590,9 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 					}
 				}
 			}
+		}
+		if dt := time.Since(t0); dt >= 150*time.Millisecond {
+			slog.Warn("IDStorageQueueX!Submit lent", "cmds", len(cmds), "ms", dt.Milliseconds())
 		}
 	}
 	getQueue := func(q uintptr) *dsQueueState {

@@ -147,6 +147,7 @@ type HostD3D12 struct {
 	yuvFrameCount   uint32
 	lastYUVTargetVA uint64
 	framesSinceYUV  uint32
+	lastPresentAt   time.Time
 	splashBuf       []byte
 	splashFrame     uint64
 	splashPct       float32
@@ -518,9 +519,17 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	tStart := time.Now()
+	var gapMs int64
+	if !h.lastPresentAt.IsZero() {
+		gapMs = tStart.Sub(h.lastPresentAt).Milliseconds()
+	}
+	h.lastPresentAt = tStart
 	defer func() {
-		if dt := time.Since(tStart); dt > 500*time.Millisecond {
+		dt := time.Since(tStart)
+		if dt > 500*time.Millisecond {
 			slog.Warn("HostD3D12 PresentClear lent", "ms", dt.Milliseconds(), "draws", len(draws), "dispatches", len(dispatches), "removedReason", fmt.Sprintf("0x%08X", h.DeviceRemovedReason()))
+		} else if h.yuvFrameCount > 0 && h.yuvFrameCount < 600 && gapMs >= 100 {
+			slog.Warn("HostD3D12 YUV écart trame élevé", "yuvFrame", h.yuvFrameCount, "gapMs", gapMs, "renderMs", dt.Milliseconds(), "draws", len(draws))
 		}
 	}()
 
