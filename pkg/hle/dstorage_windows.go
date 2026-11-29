@@ -619,11 +619,28 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		qs.mu.Lock()
 		batch := qs.unsubmitted
 		qs.unsubmitted = nil
-		if len(batch) > 0 && !qs.closed {
+		if len(batch) == 0 || qs.closed {
+			qs.mu.Unlock()
+			return
+		}
+		// Pendant la vidéo d'intro (< 20 000 lectures), exécuter Submit() en FIFO asynchrone
+		// pour ne jamais bloquer la lecture vidéo Bink2 4K.
+		// Ensuite (artworks + streaming story000 + monde 3D), exécuter en synchrone après avoir
+		// drainé la file asynchrone pour éviter tout blocage de barrière à la transition 3D.
+		if ds.readCount.Load() < 20000 {
 			qs.submitted = append(qs.submitted, batch)
 			qs.cond.Signal()
+			qs.mu.Unlock()
+			return
+		}
+		// Drainer les éventuels lots asynchrones encore en attente avant de basculer en synchrone
+		for len(qs.submitted) > 0 && !qs.closed {
+			qs.mu.Unlock()
+			time.Sleep(1 * time.Millisecond)
+			qs.mu.Lock()
 		}
 		qs.mu.Unlock()
+		runBatch(batch)
 	}
 	enqueueCmd := func(q uintptr, cmd dsPendingCmd) {
 		qs := getQueue(q)
