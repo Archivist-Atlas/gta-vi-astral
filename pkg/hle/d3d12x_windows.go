@@ -427,7 +427,46 @@ func newD3D12XDevice() uintptr {
 		return hresultOK
 	})
 	var presents atomic.Uint64
+	var lastPresentNs, lastExecNs atomic.Int64
+	var inPresent, inExec atomic.Bool
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			lp := lastPresentNs.Load()
+			if lp == 0 || presents.Load() < 300 {
+				continue
+			}
+			agoMs := (time.Now().UnixNano() - lp) / 1_000_000
+			if agoMs >= 8000 {
+				le := lastExecNs.Load()
+				var execAgoMs int64 = -1
+				if le > 0 {
+					execAgoMs = (time.Now().UnixNano() - le) / 1_000_000
+				}
+				st.mu.Lock()
+				fwCount := 0
+				for _, ws := range st.fenceWaiters {
+					fwCount += len(ws)
+				}
+				st.mu.Unlock()
+				slog.Warn("D3D12X RENDER STALL (>8s sans PresentX)",
+					"frame", presents.Load(),
+					"presentAgoMs", agoMs,
+					"execAgoMs", execAgoMs,
+					"inPresent", inPresent.Load(),
+					"inExec", inExec.Load(),
+					"execLists", st.execListsCount.Load(),
+					"draws", st.drawCalls.Load(),
+					"fenceWaiters", fwCount,
+				)
+			}
+		}
+	}()
 	cbQueueExecuteLists := syscall.NewCallback(func(this, numLists, listsPtr uintptr) uintptr {
+		inExec.Store(true)
+		defer inExec.Store(false)
+		lastExecNs.Store(time.Now().UnixNano())
 		n := uint32(numLists)
 		st.execListsCount.Add(uint64(n))
 		if n > 0 && n <= 256 && listsPtr >= 0x10000 {
@@ -448,6 +487,9 @@ func newD3D12XDevice() uintptr {
 		return hresultOK
 	})
 	cbQueuePresentX := syscall.NewCallback(func(this, numPlanes, planes, params uintptr) uintptr {
+		inPresent.Store(true)
+		defer inPresent.Store(false)
+		lastPresentNs.Store(time.Now().UnixNano())
 		n := presents.Add(1)
 		var resObj uintptr
 		var resW, resH, resFmt uint32
