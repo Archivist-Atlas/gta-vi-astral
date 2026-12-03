@@ -68,6 +68,10 @@ type HostDrawPass struct {
 	FrameNumber      uint32
 	HostPSO          uintptr
 	IsDXIL           bool   // true si HostPSO est un shader 3D DXIL SM 6.6 compilé (ne pas contourner par CopyResource)
+	IsMesh           bool   // true pour un appel DispatchMesh (ID3D12GraphicsCommandList6::DispatchMesh slot 79)
+	MeshX            uint32
+	MeshY            uint32
+	MeshZ            uint32
 	TargetVA         uint64 // Adresse GPU invitée du RenderTarget 0 (0 ou presentVA = backbuffer)
 	ExtraTargetVAs   [3]uint64
 	NumTargets       uint32 // Nombre de RTV actifs (1..4 pour MRT G-Buffer)
@@ -441,10 +445,14 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 			NumElements: uint32(len(rawDescs)),
 		}
 	}
+	var psDesc d3d12ShaderBytecode
+	if len(psBC) > 0 {
+		psDesc = d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}
+	}
 	psoDesc := d3d12GraphicsPSODesc{
 		RootSignature: h.ReplayRootSig,
 		VS:            d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&vsBC[0])), Len: uintptr(len(vsBC))},
-		PS:            d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))},
+		PS:            psDesc,
 		InputLayout:   ilDesc,
 		SampleMask:    0xFFFFFFFF,
 		RasterizerState: d3d12RasterizerDesc{
@@ -460,6 +468,14 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 		PrimitiveTopologyType: 3, // TRIANGLE
 		NumRenderTargets:      1,
 		SampleDesc:            d3d12SampleDesc{Count: 1, Quality: 0},
+	}
+	if len(psBC) == 0 {
+		// Passe profondeur / shadow-map sans Pixel Shader (VS seul)
+		psoDesc.NumRenderTargets = 0
+		psoDesc.DSVFormat = 40 // DXGI_FORMAT_D32_FLOAT
+		psoDesc.DepthStencilState.DepthEnable = 1
+		psoDesc.DepthStencilState.DepthWriteMask = 1
+		psoDesc.DepthStencilState.DepthFunc = 8 // ALWAYS
 	}
 	if blend != nil {
 		en := int32(0)
@@ -492,7 +508,9 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 			RenderTargetWriteMask: 0x0F,
 		}
 	}
-	psoDesc.RTVFormats[0] = 28 // DXGI_FORMAT_R8G8B8A8_UNORM
+	if len(psBC) > 0 {
+		psoDesc.RTVFormats[0] = 28 // DXGI_FORMAT_R8G8B8A8_UNORM
+	}
 
 	var pso uintptr
 	// ID3D12Device::CreateGraphicsPipelineState = slot 10
@@ -623,10 +641,151 @@ func CreateHostPSOFromDXIL(vsBC, psBC []byte, inputElems []HostInputElement, ble
 	if h == nil || h.Device == 0 || h.ReplayRootSig == 0 {
 		return 0, fmt.Errorf("HostD3D12 inactif")
 	}
-	if len(vsBC) == 0 || len(psBC) == 0 {
-		return 0, fmt.Errorf("bytecode DXIL vide")
+	if len(vsBC) == 0 {
+		return 0, fmt.Errorf("bytecode VS DXIL vide")
 	}
 	return h.createGraphicsPSOFromDXBC(vsBC, psBC, inputElems, blend)
+}
+
+// CreateHostMeshPSOFromDXIL crée un Mesh Shader PSO matériel (ms_6_6 + ps_6_6 optionnel)
+// via ID3D12Device2::CreatePipelineState (slot 47) avec sous-objets PC D3D12.
+func CreateHostMeshPSOFromDXIL(msBC, psBC []byte, blend *HostBlendState) (uintptr, error) {
+	hostMu.Lock()
+	h := hostInstance
+	hostMu.Unlock()
+	if h == nil || h.Device2 == 0 || h.ReplayRootSig == 0 {
+		return 0, fmt.Errorf("HostD3D12 ID3D12Device2 inactif")
+	}
+	if len(msBC) == 0 {
+		return 0, fmt.Errorf("bytecode MS DXIL vide")
+	}
+	type subRS struct {
+		Typ uint32
+		Pad uint32
+		RS  uintptr
+	}
+	type subBC struct {
+		Typ uint32
+		Pad uint32
+		BC  d3d12ShaderBytecode
+	}
+	type subBlend struct {
+		Typ   uint32
+		Blend d3d12BlendDesc
+		Pad   uint32
+	}
+	type subRast struct {
+		Typ  uint32
+		Rast d3d12RasterizerDesc
+		Pad  uint32
+	}
+	type subDS struct {
+		Typ uint32
+		DS  d3d12DepthStencilDesc
+		Pad uint32
+	}
+	type subRTVs struct {
+		Typ     uint32
+		Formats [8]uint32
+		Num     uint32
+	}
+	type subDSVFmt struct {
+		Typ uint32
+		Fmt uint32
+	}
+	type subSample struct {
+		Typ     uint32
+		Count   uint32
+		Quality uint32
+		Pad     uint32
+	}
+	type meshPSOStream struct {
+		RS   subRS
+		MS   subBC
+		PS   subBC
+		Bld  subBlend
+		Rast subRast
+		DS   subDS
+		RTV  subRTVs
+		DSV  subDSVFmt
+		Smp  subSample
+	}
+	var bDesc d3d12BlendDesc
+	if blend != nil {
+		en := int32(0)
+		if blend.BlendEnable {
+			en = 1
+		}
+		mask := blend.WriteMask
+		if mask == 0 {
+			mask = 0x0F
+		}
+		bDesc.RenderTarget[0] = d3d12RenderTargetBlendDesc{
+			BlendEnable:           en,
+			SrcBlend:              blend.SrcBlend,
+			DestBlend:             blend.DestBlend,
+			BlendOp:               blend.BlendOp,
+			SrcBlendAlpha:         blend.SrcBlendAlpha,
+			DestBlendAlpha:        blend.DestBlendAlpha,
+			BlendOpAlpha:          blend.BlendOpAlpha,
+			RenderTargetWriteMask: mask,
+		}
+	} else {
+		bDesc.RenderTarget[0] = d3d12RenderTargetBlendDesc{
+			BlendEnable:           0,
+			SrcBlend:              2, // ONE
+			DestBlend:             1, // ZERO
+			BlendOp:               1, // ADD
+			SrcBlendAlpha:         2,
+			DestBlendAlpha:        1,
+			BlendOpAlpha:          1,
+			RenderTargetWriteMask: 0x0F,
+		}
+	}
+	var psSub d3d12ShaderBytecode
+	var rtvSub subRTVs
+	var dsvSub subDSVFmt
+	var dsSub d3d12DepthStencilDesc
+	if len(psBC) > 0 {
+		psSub = d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}
+		rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{28}, Num: 1}
+		dsvSub = subDSVFmt{Typ: 16, Fmt: 0}
+		dsSub = d3d12DepthStencilDesc{DepthEnable: 0, DepthWriteMask: 0, DepthFunc: 8}
+	} else {
+		rtvSub = subRTVs{Typ: 15, Num: 0}
+		dsvSub = subDSVFmt{Typ: 16, Fmt: 40} // D32_FLOAT
+		dsSub = d3d12DepthStencilDesc{DepthEnable: 1, DepthWriteMask: 1, DepthFunc: 8}
+	}
+	stream := meshPSOStream{
+		RS:  subRS{Typ: 0, RS: h.ReplayRootSig},
+		MS:  subBC{Typ: 25 /* PC D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS */, BC: d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&msBC[0])), Len: uintptr(len(msBC))}},
+		PS:  subBC{Typ: 2, BC: psSub},
+		Bld: subBlend{Typ: 8, Blend: bDesc},
+		Rast: subRast{Typ: 10, Rast: d3d12RasterizerDesc{
+			FillMode: 3, CullMode: 1, DepthClipEnable: 1,
+		}},
+		DS:  subDS{Typ: 11, DS: dsSub},
+		RTV: rtvSub,
+		DSV: dsvSub,
+		Smp: subSample{Typ: 17, Count: 1},
+	}
+	type streamDesc struct {
+		Size uintptr
+		Ptr  uintptr
+	}
+	sd := streamDesc{Size: unsafe.Sizeof(stream), Ptr: uintptr(unsafe.Pointer(&stream))}
+	var pso uintptr
+	psoCreateMu.Lock()
+	hr := comCall(h.Device2, 47, uintptr(unsafe.Pointer(&sd)), uintptr(unsafe.Pointer(&guidID3D12PipelineState[0])), uintptr(unsafe.Pointer(&pso)))
+	psoCreateMu.Unlock()
+	runtime.KeepAlive(msBC)
+	runtime.KeepAlive(psBC)
+	runtime.KeepAlive(&stream)
+	runtime.KeepAlive(&sd)
+	if int32(hr) < 0 || pso == 0 {
+		return 0, fmt.Errorf("CreatePipelineState(Mesh DXIL SM 6.6) échoué (0x%08X)", uint32(hr))
+	}
+	return pso, nil
 }
 
 // initReplayPipeline crée la RootSignature hôte (b0 16 uints + t0 SRV + s0 static sampler),

@@ -41,6 +41,8 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		stg = dxil.StagePS
 	case StageCS:
 		stg = dxil.StageCS
+	case StageMS, StageGS:
+		stg = dxil.StageMS
 	default:
 		stg = dxil.StagePS
 	}
@@ -127,6 +129,20 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		}
 	} else if stg == dxil.StageCS {
 		sh.Threads = [3]uint32{64, 1, 1}
+	} else if stg == dxil.StageMS {
+		sh.Threads = [3]uint32{64, 1, 1}
+		sh.Mesh = &dxil.MeshInfo{
+			MaxVertices:   64,
+			MaxPrimitives: 64,
+			Topology:      2, // triangle
+		}
+		if len(outSig) > 0 {
+			sh.Outputs = toDXILSig(outSig, true)
+		} else {
+			sh.Outputs = []dxil.SigElement{
+				{Name: "SV_Position", Index: 0, Kind: 3, Comp: 9, Interp: 4, HasRow: true, Row: 0, Col: 0, Cols: 4, Usage: 0xF},
+			}
+		}
 	}
 
 	// Fichier de registres SSA pur (106 SGPRs + 256 VGPRs, 0 tableau mémoire)
@@ -280,6 +296,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 
 	// Entrées selon l'étage + UserData SGPRs live-in (chargés depuis les 64 octets hauts du Root CBV à 16128..16191).
 	const userDataCBOffset uint32 = 16128 // cbuffer reg 1008..1011
+	var meshTid dxil.V
 	if stg == dxil.StageVS {
 		for i := 0; i < 16; i++ {
 			if userDataLiveIn[i] {
@@ -303,7 +320,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				sReg[i] = readCB(userDataCBOffset + uint32(i)*4)
 			}
 		}
-	} else if stg == dxil.StageCS {
+	} else if stg == dxil.StageCS || stg == dxil.StageMS {
 		sReg[0] = sh.GroupID(b, 0)
 		sReg[1] = sh.GroupID(b, 1)
 		sReg[2] = sh.GroupID(b, 2)
@@ -315,6 +332,21 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		vReg[0] = sh.ThreadIDInGroup(b, 0)
 		vReg[1] = sh.ThreadIDInGroup(b, 1)
 		vReg[2] = sh.ThreadIDInGroup(b, 2)
+		if stg == dxil.StageMS {
+			meshTid = m.Bin(b, dxil.BinAnd, vReg[0], m.I32(63))
+			hasPrimExport := false
+			for _, ins := range insts {
+				if ins.Encoding == EncEXP && ((ins.Word0>>4)&0x3F) == 20 {
+					hasPrimExport = true
+					break
+				}
+			}
+			primCnt := zeroI32
+			if hasPrimExport {
+				primCnt = m.I32(64)
+			}
+			sh.SetMeshOutputCounts(b, m.I32(64), primCnt)
+		}
 	}
 
 	// Mémoire partagée LDS paresseuse (addrspace 3, 8192 dwords = 32 KiB)
@@ -1299,6 +1331,12 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 						expParam[p][c] = asF32(vReg[vsrc[c]])
 					}
 				}
+			case target == 20 && stg == dxil.StageMS: // exp prim (NGG/Mesh : 3 indices 10-bit dans vsrc[0])
+				packed := vReg[vsrc[0]]
+				i0 := m.Bin(b, dxil.BinAnd, packed, m.I32(63))
+				i1 := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(10)), m.I32(63))
+				i2 := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(20)), m.I32(63))
+				sh.EmitIndices(b, meshTid, i0, i1, i2)
 			case target < 4: // mrt0..3
 				for c := 0; c < 4; c++ {
 					if (en>>c)&1 != 0 {
@@ -1549,6 +1587,22 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			}
 			for col := uint8(0); col < el.Cols; col++ {
 				sh.StoreOutputF32(b, uint32(sigID), zeroI32, col, src[col])
+			}
+		}
+	} else if stg == dxil.StageMS {
+		paramIdx := 0
+		for sigID, el := range sh.Outputs {
+			var src [4]dxil.V
+			if el.Kind == 3 {
+				src = expPos
+			} else if paramIdx < 8 {
+				src = expParam[paramIdx]
+				paramIdx++
+			} else {
+				src = [4]dxil.V{zeroF32, zeroF32, zeroF32, zeroF32}
+			}
+			for col := uint8(0); col < el.Cols; col++ {
+				sh.StoreVertexOutput(b, uint32(sigID), zeroI32, col, src[col], meshTid)
 			}
 		}
 	} else if stg == dxil.StagePS {

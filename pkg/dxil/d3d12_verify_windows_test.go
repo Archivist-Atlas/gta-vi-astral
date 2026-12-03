@@ -271,4 +271,79 @@ func TestDXILHardwareCreatePSOOnWindowsD3D12(t *testing.T) {
 	}
 	defer comCallTest(loopPSO, 2)
 	t.Logf("SUCCÈS MATÉRIEL D3D12 : Compute PSO DXIL SM 6.6 Loop+Phi+LDS+Barrier accepté (len=%d, pso=0x%X)", len(loopBC), loopPSO)
+
+	// 4. Test Mesh Shader PSO SM 6.6 (ms_6_6 + ps_6_6) via ID3D12Device2::CreatePipelineState !
+	// IID_ID3D12Device2 = {30baa41e-b15b-475c-a0bb-1af5c5b64328}
+	iidDev2 := [16]byte{0x1e, 0xa4, 0xba, 0x30, 0x5b, 0xb1, 0x5c, 0x47, 0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28}
+	var dev2 uintptr
+	hr = comCallTest(dev, 0, uintptr(unsafe.Pointer(&iidDev2[0])), uintptr(unsafe.Pointer(&dev2)))
+	if int32(hr) >= 0 && dev2 != 0 {
+		defer comCallTest(dev2, 2)
+		ms := NewShader(StageMS)
+		ms.Threads = [3]uint32{64, 1, 1}
+		ms.Mesh = &MeshInfo{MaxVertices: 64, MaxPrimitives: 64, Topology: 2}
+		ms.Outputs = []SigElement{
+			{Name: "SV_Position", Index: 0, Kind: 3, Comp: 9, Interp: 4, HasRow: true, Row: 0, Col: 0, Cols: 4, Usage: 0xF},
+		}
+		tidM := ms.ThreadIDInGroup(ms.Entry, 0)
+		ms.SetMeshOutputCounts(ms.Entry, ms.M.I32(3), ms.M.I32(1))
+		ms.StoreVertexOutput(ms.Entry, 0, ms.M.I32(0), 0, ms.M.F32(0), tidM)
+		ms.StoreVertexOutput(ms.Entry, 0, ms.M.I32(0), 1, ms.M.F32(0), tidM)
+		ms.StoreVertexOutput(ms.Entry, 0, ms.M.I32(0), 2, ms.M.F32(0), tidM)
+		ms.StoreVertexOutput(ms.Entry, 0, ms.M.I32(0), 3, ms.M.F32(1), tidM)
+		ms.EmitIndices(ms.Entry, ms.M.I32(0), ms.M.I32(0), ms.M.I32(1), ms.M.I32(2))
+		ms.M.Terminate(ms.Entry, Term{Kind: TermRet})
+		msBC := ms.Finish()
+
+		// Stream PC D3D12 : subobject type (u32 + pad u32) aligné 8 octets :
+		// 0=ROOT_SIG, 25=MS (PC!), 2=PS, 15=RTV_FORMATS, 17=SAMPLE_DESC
+		type subRS struct {
+			Typ uint32
+			Pad uint32
+			RS  uintptr
+		}
+		type subBC struct {
+			Typ uint32
+			Pad uint32
+			BC  bytecode
+		}
+		type subRTVs struct {
+			Typ     uint32
+			Formats [8]uint32
+			Num     uint32
+		}
+		type subSample struct {
+			Typ     uint32
+			Count   uint32
+			Quality uint32
+			Pad     uint32
+		}
+		type meshStream struct {
+			RS  subRS
+			MS  subBC
+			PS  subBC
+			RTV subRTVs
+			Smp subSample
+		}
+		stream := meshStream{
+			RS:  subRS{Typ: 0, RS: rootSig},
+			MS:  subBC{Typ: 25, BC: bytecode{Ptr: uintptr(unsafe.Pointer(&msBC[0])), Len: uintptr(len(msBC))}},
+			PS:  subBC{Typ: 2, BC: bytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}},
+			RTV: subRTVs{Typ: 15, Formats: [8]uint32{28}, Num: 1},
+			Smp: subSample{Typ: 17, Count: 1},
+		}
+		type streamDesc struct {
+			Size uintptr
+			Ptr  uintptr
+		}
+		sd := streamDesc{Size: unsafe.Sizeof(stream), Ptr: uintptr(unsafe.Pointer(&stream))}
+		var meshPSO uintptr
+		// ID3D12Device2::CreatePipelineState = slot 47
+		hr = comCallTest(dev2, 47, uintptr(unsafe.Pointer(&sd)), uintptr(unsafe.Pointer(&iidPSO[0])), uintptr(unsafe.Pointer(&meshPSO)))
+		if int32(hr) < 0 || meshPSO == 0 {
+			t.Fatalf("CreatePipelineState(DXIL SM 6.6 MS+PS) rejeté par le pilote D3D12 (hr=0x%08X, ms=%d, ps=%d)", uint32(hr), len(msBC), len(psBC))
+		}
+		defer comCallTest(meshPSO, 2)
+		t.Logf("SUCCÈS MATÉRIEL D3D12 : Mesh PSO DXIL SM 6.6 MS+PS accepté (ms=%d, ps=%d, pso=0x%X)", len(msBC), len(psBC), meshPSO)
+	}
 }

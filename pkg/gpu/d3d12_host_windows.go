@@ -80,6 +80,16 @@ var (
 		0xdb, 0x9b, 0xd9, 0x94, 0xf8, 0xf1, 0xb0, 0x4a,
 		0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1,
 	}
+	// IID_ID3D12Device2 = {30baa41e-b15b-475c-a0bb-1af5c5b64328}
+	guidID3D12Device2 = [16]byte{
+		0x1e, 0xa4, 0xba, 0x30, 0x5b, 0xb1, 0x5c, 0x47,
+		0xa0, 0xbb, 0x1a, 0xf5, 0xc5, 0xb6, 0x43, 0x28,
+	}
+	// IID_ID3D12GraphicsCommandList6 = {c3827890-e548-4cfa-96cf-5689a9370f80}
+	guidID3D12GraphicsCommandList6 = [16]byte{
+		0x90, 0x78, 0x82, 0xc3, 0x48, 0xe5, 0xfa, 0x4c,
+		0x96, 0xcf, 0x56, 0x89, 0xa9, 0x37, 0x0f, 0x80,
+	}
 )
 
 // HostD3D12 encapsule un vrai ID3D12Device Windows, une CommandQueue directe,
@@ -88,6 +98,7 @@ var (
 type HostD3D12 struct {
 	mu           sync.Mutex
 	Device       uintptr
+	Device2      uintptr
 	Queue        uintptr
 	Factory      uintptr
 	SwapChain    uintptr
@@ -104,6 +115,7 @@ type HostD3D12 struct {
 	BackBuffers  [2]uintptr
 	CmdAlloc     uintptr
 	CmdList      uintptr
+	CmdList6     uintptr
 	Fence        uintptr
 	FenceEvent   uintptr
 	FenceValue   uint64
@@ -409,12 +421,21 @@ func (h *HostD3D12) initPresentPipeline() {
 		}
 	}
 
-	// 2. CommandAllocator + CommandList (fermée au repos)
+	// 2. CommandAllocator + CommandList (fermée au repos) + QueryInterface ID3D12Device2 / CommandList6 (Mesh Shaders)
+	var dev2 uintptr
+	if int32(comCall(h.Device, 0, uintptr(unsafe.Pointer(&guidID3D12Device2[0])), uintptr(unsafe.Pointer(&dev2)))) >= 0 && dev2 != 0 {
+		h.Device2 = dev2
+	}
 	if int32(comCall(h.Device, 9, 0 /* DIRECT */, uintptr(unsafe.Pointer(&guidID3D12CommandAllocator[0])), uintptr(unsafe.Pointer(&h.CmdAlloc)))) < 0 || h.CmdAlloc == 0 {
 		return
 	}
 	if int32(comCall(h.Device, 12, 0, 0 /* DIRECT */, h.CmdAlloc, 0, uintptr(unsafe.Pointer(&guidID3D12GraphicsCommandList[0])), uintptr(unsafe.Pointer(&h.CmdList)))) < 0 || h.CmdList == 0 {
 		return
+	}
+	var cl6 uintptr
+	if int32(comCall(h.CmdList, 0, uintptr(unsafe.Pointer(&guidID3D12GraphicsCommandList6[0])), uintptr(unsafe.Pointer(&cl6)))) >= 0 && cl6 != 0 {
+		h.CmdList6 = cl6
+		slog.Info("Host D3D12 Mesh Shaders SM 6.6 prêts (ID3D12Device2 + ID3D12GraphicsCommandList6)")
 	}
 	_ = comCall(h.CmdList, 9) // Close
 
@@ -1095,6 +1116,28 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						udPS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstPS[16128])), 16)
 						copy(udPS, d.UserData[:])
 						_ = comCall(h.CmdList, 38, 2, uintptr(h.UploadCBGPU+psSlot)) // b1 (PS)
+					}
+					if d.IsMesh {
+						if h.CmdList6 != 0 && d.HostPSO != 0 && d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
+							// Exécution matérielle Mesh Shader SM 6.6 : ID3D12GraphicsCommandList6::DispatchMesh (slot 79)
+							mx, my, mz := d.MeshX, d.MeshY, d.MeshZ
+							if mx > 65535 {
+								mx = 65535
+							}
+							if my > 65535 {
+								my = 65535
+							}
+							if mz > 65535 {
+								mz = 65535
+							}
+							_ = comCall(h.CmdList6, 79, uintptr(mx), uintptr(my), uintptr(mz))
+							if curTargetVA != 0 {
+								rtHasDraws[curTargetVA] = true
+							} else {
+								bbDrawnThisFrame = true
+							}
+						}
+						continue
 					}
 					// Expansion Xbox RECTLIST (topo=17, 3 sommets par rectangle -> 2 triangles = 6 sommets, tout stride >= 12)
 					// Détecte automatiquement le sommet d'angle droit (V0, V1 ou V2) via produit scalaire pour supporter tous les ordres Xbox.
