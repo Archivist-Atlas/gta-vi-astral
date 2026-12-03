@@ -540,9 +540,11 @@ func newD3D12XDevice() uintptr {
 		}
 		return hresultOK
 	})
+	var syncCompileNs atomic.Int64
 	cbQueuePresentX := syscall.NewCallback(func(this, numPlanes, planes, params uintptr) uintptr {
 		inPresent.Store(true)
 		defer inPresent.Store(false)
+		syncCompileNs.Store(0)
 		lastPresentNs.Store(time.Now().UnixNano())
 		n := presents.Add(1)
 		var resObj uintptr
@@ -1296,10 +1298,13 @@ func newD3D12XDevice() uintptr {
 					"hostPSO", fmt.Sprintf("0x%X", hPSO),
 					"cs", fmt.Sprintf("%d/%d ins (%dB)", csDX.LoweredInsts, csDX.TotalInsts, len(csDX.Bytecode)))
 			}
-			// Les petits/moyens Compute DXIL (~2 ms en pur Go) sont compilés en synchrone afin que
-			// les dispatches critiques (culling/skinning/lighting) s'exécutent dès la toute première frame 3D.
-			if len(csData) <= 16384 {
+			// Budget synchrone strict (15 ms/frame, jamais pendant la vidéo d'intro < 5000 draws) :
+			// élimine l'accroc à la 3e seconde de la vidéo d'intro et empêche tout gel de 40s en 3D.
+			const syncBudgetNs = int64(15 * time.Millisecond)
+			if st.drawCalls.Load() > 5000 && len(csData) <= 4096 && syncCompileNs.Load() < syncBudgetNs {
+				t0 := time.Now()
 				compileCS()
+				syncCompileNs.Add(time.Since(t0).Nanoseconds())
 			} else {
 				go func() {
 					psoCompileSem <- struct{}{}
@@ -1494,12 +1499,15 @@ func newD3D12XDevice() uintptr {
 				slog.Info("GPU_TRACE PSO missing ops", "guestPSO", fmt.Sprintf("0x%X", psoObj), "vsMissing", vsOut.MissingOps, "psMissing", psOut.MissingOps)
 			}
 		}
-		// Après l'UI initiale (> 5 000 draws), les shaders 3D compacts (<= 32 Ko DXBC, ~2 ms en DXIL pur Go)
-		// sont compilés en synchrone pour rendre les passes post-process/géométrie dès la toute première frame 3D.
-		// Les méga-shaders (> 32 Ko) passent en arrière-plan.
+		// Après l'UI initiale (> 5 000 draws), seuls les petits shaders 3D (<= 8 Ko DXBC)
+		// utilisent le budget synchrone (15 ms/frame) ; tous les méga-shaders (2000-7000 ins)
+		// compilent en parallèle sur le pool multi-cœur sans jamais geler PresentX ni réafficher le chargement.
+		const syncBudgetNs = int64(15 * time.Millisecond)
 		if st.drawCalls.Load() > 5000 {
-			if len(vsData)+len(psData) <= 32768 {
+			if len(vsData)+len(psData) <= 8192 && syncCompileNs.Load() < syncBudgetNs {
+				t0 := time.Now()
 				runGraphicsCompile(true, true)
+				syncCompileNs.Add(time.Since(t0).Nanoseconds())
 			} else {
 				go func() {
 					psoCompileSem <- struct{}{}
@@ -1900,9 +1908,9 @@ func newD3D12XDevice() uintptr {
 		}
 		st.mu.Unlock()
 		if !hasSig || !cs.valid || (cs.kind != 0 && cs.kind != 1 && cs.kind != 2) || argBase == 0 {
-			if indirectSkipLogs.Add(1) <= 5 {
+			if indirectSkipLogs.Add(1) <= 8 {
 				slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect ignoré",
-					"hasSig", hasSig, "valid", cs.valid, "kind", cs.kind,
+					"sig", fmt.Sprintf("0x%X", sig), "hasSig", hasSig, "valid", cs.valid, "kind", cs.kind,
 					"argBase", fmt.Sprintf("0x%X", argBase), "maxCount", uint32(maxCount))
 			}
 			return 0
@@ -2871,9 +2879,11 @@ func newD3D12XDevice() uintptr {
 					var cs cmdSigDesc
 					cs.byteStride = byteStride
 					var curOff uint32
+					var argTypes []uint32
 					for i := uint32(0); i < numArgs; i++ {
 						ap := pArgs + uintptr(i)*16
 						argType := *(*uint32)(osPtr(ap + 0))
+						argTypes = append(argTypes, argType)
 						switch argType {
 						case 0: // DRAW
 							cs.kind = 0
@@ -2900,13 +2910,21 @@ func newD3D12XDevice() uintptr {
 						case 6, 7, 8: // CBV, SRV, UAV
 							curOff += 8
 						case 10: // DISPATCH_MESH
+							cs.kind = 10
+							cs.argOffset = curOff
+							cs.valid = true
 							curOff += 12
 						}
 					}
 					if cs.valid {
 						st.mu.Lock()
 						st.cmdSigs[obj] = cs
+						nSigs := len(st.cmdSigs)
 						st.mu.Unlock()
+						if nSigs <= 12 {
+							slog.Info("ID3D12DeviceX!CreateCommandSignature",
+								"sig", fmt.Sprintf("0x%X", obj), "stride", byteStride, "args", argTypes, "kind", cs.kind)
+						}
 					}
 				}
 			}

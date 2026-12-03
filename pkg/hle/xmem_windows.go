@@ -108,15 +108,35 @@ func (p *physAllocator) free(n, pagesPtr uintptr) uintptr {
 }
 
 func (p *physAllocator) unmapLocked(base, length uintptr) {
-	if kbaseUnmapViewOfFile2.Find() != nil {
+	if length == 0 || kbaseUnmapViewOfFile2.Find() != nil {
 		return
 	}
 	hProc, _, _ := k32GetCurrProc.Call()
 	end := base + length
+	type hitView struct {
+		vBase uintptr
+		v     physView
+	}
+	var hits []hitView
 	for vBase, v := range p.views {
 		if vBase < end && vBase+v.size > base {
-			_, _, _ = kbaseUnmapViewOfFile2.Call(hProc, vBase, memPreservePlacehold)
-			delete(p.views, vBase)
+			hits = append(hits, hitView{vBase: vBase, v: v})
+		}
+	}
+	for _, h := range hits {
+		delete(p.views, h.vBase)
+		_, _, _ = kbaseUnmapViewOfFile2.Call(hProc, h.vBase, memPreservePlacehold)
+		// Préserve les tranches gauche et droite de la vue qui débordent de [base, end) :
+		// sinon démappage d'une page 64 KiB au milieu d'un bloc 64 Mo rend toute la zone non inscriptible !
+		if h.vBase < base {
+			p.mapRunLocked(h.vBase, base-h.vBase, h.v.slice)
+		}
+		if h.vBase+h.v.size > end {
+			rightSlice := physSlice{
+				section: h.v.slice.section,
+				index:   h.v.slice.index + (end-h.vBase)/xmemPageSize,
+			}
+			p.mapRunLocked(end, (h.vBase+h.v.size)-end, rightSlice)
 		}
 	}
 }
@@ -170,7 +190,7 @@ func (p *physAllocator) mapPages(address, n, pagesPtr uintptr) uintptr {
 	for i := uintptr(0); i < n; {
 		first, ok := p.pages[ids[i]]
 		if !ok {
-			slog.Warn("XMemMapPhysicalPages: page inconnue", "page", ids[i])
+			slog.Warn("XMemMapPhysicalPages: page inconnue", "addr", address, "n", n, "idx", i, "page", ids[i], "maxPage", p.nextPage)
 			return 0
 		}
 		run := uintptr(1)
