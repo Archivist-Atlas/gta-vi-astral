@@ -4,7 +4,6 @@ package hle
 
 import (
 	"bytes"
-	"compress/flate"
 	"compress/zlib"
 	"encoding/hex"
 	"fmt"
@@ -35,6 +34,43 @@ const (
 
 // dsPendingCmd mémorise une commande DirectStorage en attente jusqu'à Submit()
 // ou auto-submit à capacity/2 (en ordre FIFO strict).
+type dsFileHandle struct {
+	file     *os.File
+	name     string
+	inFlight atomic.Int32
+	closed   atomic.Bool
+}
+
+func (f *dsFileHandle) acquire() bool {
+	if f == nil || f.closed.Load() {
+		return false
+	}
+	f.inFlight.Add(1)
+	if f.closed.Load() {
+		f.release()
+		return false
+	}
+	return true
+}
+
+func (f *dsFileHandle) release() {
+	if f == nil {
+		return
+	}
+	if f.inFlight.Add(-1) == 0 && f.closed.Load() {
+		_ = f.file.Close()
+	}
+}
+
+func (f *dsFileHandle) closeLater() {
+	if f == nil {
+		return
+	}
+	if f.closed.CompareAndSwap(false, true) && f.inFlight.Load() == 0 {
+		_ = f.file.Close()
+	}
+}
+
 type dsPendingCmd struct {
 	kind             dsCmdKind
 	opts             uint64
@@ -42,6 +78,8 @@ type dsPendingCmd struct {
 	pageOff          int
 	dstSize          uint32
 	srcPtr           uintptr
+	srcFile          *dsFileHandle
+	memSrcSnap       []byte
 	srcOff           uint64
 	srcSize          uint32
 	intermediateSize uint32
@@ -72,8 +110,7 @@ type dsChunkCache struct {
 type dstorageState struct {
 	vfs           *VirtualFS
 	mu            sync.Mutex
-	files         map[uintptr]*os.File
-	fileNames     map[uintptr]string
+	files         map[uintptr]*dsFileHandle
 	statuses      map[uintptr]*dstorageStatus
 	queues        map[uintptr]*dsQueueState
 	lastChunks    map[uintptr][]dsChunkCache
@@ -84,6 +121,7 @@ type dstorageState struct {
 	bcpackWarns   atomic.Int32
 	zlibWarns     atomic.Int32
 	chunkContHits atomic.Uint64
+	autoSubmits   atomic.Uint64
 }
 
 type dstorageStatus struct {
@@ -94,8 +132,7 @@ type dstorageStatus struct {
 func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 	ds := &dstorageState{
 		vfs:        vfs,
-		files:      make(map[uintptr]*os.File),
-		fileNames:  make(map[uintptr]string),
+		files:      make(map[uintptr]*dsFileHandle),
 		statuses:   make(map[uintptr]*dstorageStatus),
 		queues:     make(map[uintptr]*dsQueueState),
 		lastChunks: make(map[uintptr][]dsChunkCache),
@@ -105,13 +142,16 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 
 	// Vtables partagées O(1) pour IDStorageFileX, IDStorageStatusArrayX et IDStorageQueueX
 	dsFileProto := NewCOMObject("IDStorageFileX", 16, map[int]uintptr{
-		3: syscall.NewCallback(func(this uintptr) uintptr { // Close
+		3: syscall.NewCallback(func(this uintptr) uintptr { // Close (différé tant que des lectures async sont en vol)
 			ds.mu.Lock()
-			if fh, ok := ds.files[this]; ok {
-				_ = fh.Close()
+			fh, ok := ds.files[this]
+			if ok {
 				delete(ds.files, this)
 			}
 			ds.mu.Unlock()
+			if fh != nil {
+				fh.closeLater()
+			}
 			return 0
 		}),
 		4: syscall.NewCallback(func(this, infoPtr uintptr) uintptr { // GetFileInformation (52 octets)
@@ -121,7 +161,7 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 			if fh == nil || infoPtr == 0 {
 				return hresultInvalidArg
 			}
-			st, err := fh.Stat()
+			st, err := fh.file.Stat()
 			if err != nil {
 				return 0x80070002
 			}
@@ -142,8 +182,7 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		if obj != 0 {
 			*(*uintptr)(osPtr(obj)) = dsFileVtable
 			ds.mu.Lock()
-			ds.files[obj] = f
-			ds.fileNames[obj] = name
+			ds.files[obj] = &dsFileHandle{file: f, name: name}
 			ds.mu.Unlock()
 		}
 		return obj
@@ -216,6 +255,9 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 	}
 
 	execDSReq := func(r dsPendingCmd) uint32 {
+		if r.srcFile != nil {
+			defer r.srcFile.release()
+		}
 		opts, dstPtr, pageOff, dstSize, srcPtr, srcOff, srcSize, interSize := r.opts, r.dstPtr, r.pageOff, r.dstSize, r.srcPtr, r.srcOff, r.srcSize, r.intermediateSize
 		if dstPtr == 0 || dstSize == 0 || srcPtr == 0 {
 			return uint32(hresultOK)
@@ -228,17 +270,22 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		)
 		var raw []byte
 		if opts&optMemSrc != 0 {
-			if srcSize > 0 && srcSize <= (64<<20) && isGuestReadable(srcPtr, uint64(srcSize)) {
+			if len(r.memSrcSnap) > 0 {
+				raw = r.memSrcSnap
+			} else if srcSize > 0 && srcSize <= (64<<20) && isGuestReadable(srcPtr, uint64(srcSize)) {
 				raw = make([]byte, srcSize)
 				copy(raw, unsafe.Slice((*byte)(osPtr(srcPtr)), srcSize))
 			}
 		} else {
-			ds.mu.Lock()
-			fh := ds.files[srcPtr]
-			ds.mu.Unlock()
+			fh := r.srcFile
+			if fh == nil {
+				ds.mu.Lock()
+				fh = ds.files[srcPtr]
+				ds.mu.Unlock()
+			}
 			if fh != nil && srcSize > 0 && srcSize <= (64<<20) {
 				raw = make([]byte, srcSize)
-				n, _ := fh.ReadAt(raw, int64(srcOff))
+				n, _ := fh.file.ReadAt(raw, int64(srcOff))
 				raw = raw[:n]
 			} else if fh == nil && srcSize > 0 && srcSize <= (64<<20) && isGuestReadable(srcPtr, uint64(srcSize)) {
 				raw = make([]byte, srcSize)
@@ -301,14 +348,17 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 				if fullSize < 262144 && srcSize > 65536 {
 					fullSize = 262144
 				}
-				ds.mu.Lock()
-				fh := ds.files[srcPtr]
-				ds.mu.Unlock()
+				fh := r.srcFile
+				if fh == nil {
+					ds.mu.Lock()
+					fh = ds.files[srcPtr]
+					ds.mu.Unlock()
+				}
 				if fh == nil {
 					return false
 				}
 				baseRaw := make([]byte, srcSize)
-				n, _ := fh.ReadAt(baseRaw, int64(lc.srcOff))
+				n, _ := fh.file.ReadAt(baseRaw, int64(lc.srcOff))
 				baseRaw = baseRaw[:n]
 				if len(baseRaw) == 0 {
 					return false
@@ -359,10 +409,16 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 			return true
 		}
 		fileName := func() string {
+			if r.srcFile != nil {
+				return r.srcFile.name
+			}
 			ds.mu.Lock()
-			nm := ds.fileNames[srcPtr]
+			fh := ds.files[srcPtr]
 			ds.mu.Unlock()
-			return nm
+			if fh != nil {
+				return fh.name
+			}
+			return ""
 		}
 		var written int
 		resHR := uint32(hresultOK)
@@ -447,20 +503,11 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 				written = int(dstSize)
 				ds.bytesRead.Add(uint64(written))
 			} else {
-				// Repli RFC 1951 (deflate brut sans en-tête zlib 2 octets)
-				fr := flate.NewReader(bytes.NewReader(raw))
-				fn, ferr := io.ReadFull(fr, dst)
-				_ = fr.Close()
-				if fn > 0 && (ferr == nil || ferr == io.EOF || ferr == io.ErrUnexpectedEOF) {
-					written = fn
-					ds.bytesRead.Add(uint64(written))
-				} else {
-					resHR = 0x8007000D // ERROR_INVALID_DATA
-					if ds.zlibWarns.Add(1) <= 8 {
-						slog.Warn("IDStorageQueueX!EnqueueRequest zlib err",
-							"file", fileName(), "opts", fmt.Sprintf("0x%x", opts), "err", err, "srcSize", srcSize, "dstSize", dstSize,
-							"interSize", interSize, "srcOff", srcOff, "head", headHex(raw))
-					}
+				resHR = 0x8007000D // ERROR_INVALID_DATA
+				if ds.zlibWarns.Add(1) <= 8 {
+					slog.Warn("IDStorageQueueX!EnqueueRequest zlib err",
+						"file", fileName(), "opts", fmt.Sprintf("0x%x", opts), "err", err, "srcSize", srcSize, "dstSize", dstSize,
+						"interSize", interSize, "srcOff", srcOff, "head", headHex(raw))
 				}
 			}
 		} else {
@@ -629,11 +676,37 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 	enqueueCmd := func(q uintptr, cmd dsPendingCmd) {
 		qs := getQueue(q)
 		if qs == nil {
+			if cmd.srcFile != nil {
+				cmd.srcFile.release()
+			}
 			return
 		}
 		qs.mu.Lock()
 		if !qs.closed {
 			qs.unsubmitted = append(qs.unsubmitted, cmd)
+			// Auto-submit matériel Xbox Series à capacity/2 (hors PAGE_DESTINATION dont la liste
+			// peut encore être remplie par le titre avant Submit(), sauf si la file atteint capacity-1).
+			halfCap := qs.capacity / 2
+			if halfCap < 1 {
+				halfCap = 1
+			}
+			hasPageDst := false
+			for _, c := range qs.unsubmitted {
+				if c.kind == dsCmdRead && (c.opts&(1<<21)) != 0 {
+					hasPageDst = true
+					break
+				}
+			}
+			if (!hasPageDst && len(qs.unsubmitted) >= halfCap) || len(qs.unsubmitted) >= qs.capacity-1 {
+				qs.submitted = append(qs.submitted, qs.unsubmitted)
+				qs.unsubmitted = nil
+				qs.cond.Signal()
+				if n := ds.autoSubmits.Add(1); n == 1 || n%16 == 0 {
+					slog.Info("IDStorageQueueX!auto-submit actif", "count", n, "capacity", qs.capacity, "hasPageDst", hasPageDst)
+				}
+			}
+		} else if cmd.srcFile != nil {
+			cmd.srcFile.release()
 		}
 		qs.mu.Unlock()
 	}
@@ -656,9 +729,24 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 				slog.Warn("IDStorageQueueX!EnqueueRequest ignoré (null/zero)", "opts", opts, "dst", dstPtr, "dstSize", dstSize, "src", srcPtr, "srcSize", srcSize)
 				return 0
 			}
+			var srcFile *dsFileHandle
+			var memSnap []byte
+			if opts&(1<<22) != 0 {
+				if srcSize > 0 && srcSize <= (64<<20) && isGuestReadable(srcPtr, uint64(srcSize)) {
+					memSnap = make([]byte, srcSize)
+					copy(memSnap, unsafe.Slice((*byte)(osPtr(srcPtr)), srcSize))
+				}
+			} else {
+				ds.mu.Lock()
+				fh := ds.files[srcPtr]
+				ds.mu.Unlock()
+				if fh != nil && fh.acquire() {
+					srcFile = fh
+				}
+			}
 			enqueueCmd(this, dsPendingCmd{
 				kind: dsCmdRead, opts: opts, dstPtr: dstPtr, pageOff: pageOff, dstSize: dstSize,
-				srcPtr: srcPtr, srcOff: srcOff, srcSize: srcSize, intermediateSize: interSize,
+				srcPtr: srcPtr, srcFile: srcFile, memSrcSnap: memSnap, srcOff: srcOff, srcSize: srcSize, intermediateSize: interSize,
 			})
 			return 0
 		}),
@@ -694,9 +782,15 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 			if qs != nil {
 				qs.mu.Lock()
 				qs.closed = true
+				dropped := qs.unsubmitted
 				qs.unsubmitted = nil
 				qs.cond.Broadcast()
 				qs.mu.Unlock()
+				for _, c := range dropped {
+					if c.srcFile != nil {
+						c.srcFile.release()
+					}
+				}
 				<-qs.done
 			}
 			return hresultOK

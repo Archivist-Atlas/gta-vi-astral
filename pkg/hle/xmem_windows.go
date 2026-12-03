@@ -190,8 +190,13 @@ func (p *physAllocator) mapPages(address, n, pagesPtr uintptr) uintptr {
 	for i := uintptr(0); i < n; {
 		first, ok := p.pages[ids[i]]
 		if !ok {
-			slog.Warn("XMemMapPhysicalPages: page inconnue", "addr", address, "n", n, "idx", i, "page", ids[i], "maxPage", p.nextPage)
-			return 0
+			slog.Warn("XMemMapPhysicalPages: page inconnue (allocation secours 64 KiB)", "addr", address, "n", n, "idx", i, "page", ids[i], "maxPage", p.nextPage)
+			hSec, _, _ := k32CreateFileMappingW.Call(invalidHandleVal, 0, pageRW|secReserve, 0, xmemPageSize, 0)
+			if hSec == 0 {
+				return 0
+			}
+			first = physSlice{section: hSec, index: 0}
+			p.pages[ids[i]] = first
 		}
 		run := uintptr(1)
 		for i+run < n {
