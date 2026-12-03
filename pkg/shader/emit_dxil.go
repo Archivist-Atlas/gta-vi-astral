@@ -198,7 +198,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		vReg[2] = sh.ThreadIDInGroup(b, 2)
 	}
 
-	// CBV racine paresseux (b0 pour VS/CS, b1 pour PS)
+	// CBV racine paresseux (b0 pour VS/CS, b1 pour PS) — toujours émis dans sh.Entry pour dominer tout le CFG.
 	cbSlot := uint32(0)
 	if stg == dxil.StagePS {
 		cbSlot = 1
@@ -207,7 +207,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	hasCB := false
 	getCB := func() dxil.V {
 		if !hasCB {
-			cbHandle = sh.DeclareRootCBV(b, cbSlot, dxil.UserDataSpace)
+			cbHandle = sh.DeclareRootCBV(sh.Entry, cbSlot, dxil.UserDataSpace)
 			hasCB = true
 		}
 		return cbHandle
@@ -235,8 +235,10 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	// Gestionnaire de textures : les 4 premiers slots SRV distincts sont liés sur t0..t3 + s0
 	// (compatibilité directe avec les textures uploadées & RT offscreen de HostD3D12),
 	// les slots suivants utilisent ResourceDescriptorHeap[] + SamplerDescriptorHeap[0] (SM 6.6 Bindless).
+	// Tous les handles sont créés dans sh.Entry pour garantir la dominance SSA sur tout le CFG.
 	var srvSlots []uint32
 	srvSlotToTexIdx := map[uint32]uint32{}
+	srvSlotHandles := map[uint32]dxil.V{}
 	var staticSmp, bindlessSmp dxil.V
 	hasStaticSmp, hasBindlessSmp := false, false
 	getTexAndSampler := func(slot uint32) (dxil.V, dxil.V) {
@@ -248,16 +250,26 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		}
 		if texIdx < 4 {
 			if !hasStaticSmp {
-				staticSmp = sh.DeclareStaticSampler(b, 0)
+				staticSmp = sh.DeclareStaticSampler(sh.Entry, 0)
 				hasStaticSmp = true
 			}
-			return sh.DeclareTexture2DSRV(b, texIdx, dxil.UserDataSpace), staticSmp
+			h, ok := srvSlotHandles[slot]
+			if !ok {
+				h = sh.DeclareTexture2DSRV(sh.Entry, texIdx, dxil.UserDataSpace)
+				srvSlotHandles[slot] = h
+			}
+			return h, staticSmp
 		}
 		if !hasBindlessSmp {
-			bindlessSmp = sh.CreateHandleFromHeap(b, zeroI32, true, false, 14, 0)
+			bindlessSmp = sh.CreateHandleFromHeap(sh.Entry, zeroI32, true, false, 14, 0)
 			hasBindlessSmp = true
 		}
-		return sh.CreateHandleFromHeap(b, m.I32(slot), false, false, 2, 9), bindlessSmp
+		h, ok := srvSlotHandles[slot]
+		if !ok {
+			h = sh.CreateHandleFromHeap(sh.Entry, m.I32(slot), false, false, 2, 9)
+			srvSlotHandles[slot] = h
+		}
+		return h, bindlessSmp
 	}
 
 	// Lecture source RDNA2/GFX10 -> SSA i32
@@ -544,19 +556,16 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	var cbDescSlot uint32
 	foundCBSlot := false
 
-	for _, ins := range insts {
+	// Traduction d'une instruction RDNA2/GFX10 dans le bloc courant `b`.
+	// Retourne true si l'instruction est un terminateur SOPP déjà géré par le CFG.
+	emitOneInst := func(ins GFX10Inst) {
 		ok := false
 		switch ins.Encoding {
 		case EncSOPP:
 			op := (ins.Word0 >> 16) & 0x7F
-			if op == 0x01 { // s_endpgm
-				lowered++
-				goto done
-			}
-			if op == 0x0A { // s_barrier
+			if op == 0x0A && (stg == dxil.StageCS || stg == dxil.StageMS) { // s_barrier (légal uniquement en CS/MS)
 				sh.Barrier(b, 3)
 			}
-			// s_nop, s_waitcnt, s_branch, s_cbranch_* (prédiction linéaire sécurisée en SSA)
 			ok = true
 
 		case EncSOP1:
@@ -896,6 +905,21 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			case op == 0x377: // v_add_lshl_u32
 				writeV(vdst, m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAdd, aI, bI), m.Bin(b, dxil.BinAnd, cI, m.I32(31))))
 				ok = true
+			case op == 0x344: // v_perm_b32 (sélection d'octets dans 64 bits aI:bI selon cI)
+				res := zeroI32
+				for byteIdx := uint32(0); byteIdx < 4; byteIdx++ {
+					sel := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, cI, m.I32(byteIdx*8)), m.I32(0xFF))
+					// sel 0..3 -> octet dans bI ; sel 4..7 -> octet dans aI ; >=8 -> 0 ou 0xFF
+					shLo := m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAnd, sel, m.I32(3)), m.I32(3))
+					fromB := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, bI, shLo), m.I32(0xFF))
+					fromA := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, aI, shLo), m.I32(0xFF))
+					pick := m.Select(b, m.Cmp(b, dxil.PredULTI, sel, m.I32(4)), fromB, fromA)
+					pick = m.Select(b, m.Cmp(b, dxil.PredEQ, sel, m.I32(0x0C)), zeroI32, pick)
+					pick = m.Select(b, m.Cmp(b, dxil.PredEQ, sel, m.I32(0x0D)), m.I32(0xFF), pick)
+					res = m.Bin(b, dxil.BinOr, res, m.Bin(b, dxil.BinShl, pick, m.I32(byteIdx*8)))
+				}
+				writeV(vdst, res)
+				ok = true
 			}
 
 		case EncSMEM:
@@ -1097,7 +1121,215 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		}
 	}
 
-done:
+	// Construction du graphe de flot de contrôle (CFG) RDNA2 -> blocs de base DXIL + nœuds SSA Phi
+	cfgBlocks := buildDXILCFG(insts)
+	multiBlock := len(cfgBlocks) > 1
+	if !multiBlock {
+		// Chemin rapide mono-bloc (0 overhead sur shaders linéaires)
+		for _, ins := range insts {
+			if ins.Encoding == EncSOPP && ((ins.Word0>>16)&0x7F) == 0x01 {
+				lowered++
+				break
+			}
+			emitOneInst(ins)
+		}
+	} else {
+		// Multi-bloc CFG complet : vraies branches conditionnelles (s_cbranch_*) et boucles avec nœuds Phi SSA
+		dirty := analyzeDirtyRegs(insts, cfgBlocks)
+		if dirty.exec {
+			execStaticTrue = false
+		}
+
+		// Snapshot de l'état initial (entrée du shader, qui domine tous les blocs)
+		snapState := func() dxilRegState {
+			var st dxilRegState
+			copy(st.s[:], sReg)
+			copy(st.v[:], vReg)
+			st.scc, st.vcc, st.exec = scc, vcc, execMask
+			st.expPos = expPos
+			st.expParam = expParam
+			st.expMRT = expMRT
+			return st
+		}
+		loadState := func(st dxilRegState) {
+			copy(sReg, st.s[:])
+			copy(vReg, st.v[:])
+			scc, vcc, execMask = st.scc, st.vcc, st.exec
+			expPos = st.expPos
+			expParam = st.expParam
+			expMRT = st.expMRT
+		}
+		entryState := snapState()
+
+		// Alloue les blocs DXIL atteignables. Si le bloc 0 a un prédécesseur (boucle vers PC=0),
+		// on conserve sh.Entry comme pré-en-tête et on crée un bloc séparé pour cfgBlocks[0].
+		entryHasPred := len(cfgBlocks[0].preds) > 0
+		for i := range cfgBlocks {
+			if !cfgBlocks[i].reachable {
+				continue
+			}
+			if i == 0 && !entryHasPred {
+				cfgBlocks[i].dxBlock = sh.Entry
+			} else {
+				cfgBlocks[i].dxBlock = m.NewBlock()
+			}
+		}
+		if entryHasPred {
+			m.Terminate(sh.Entry, dxil.Term{Kind: dxil.TermBr, True: cfgBlocks[0].dxBlock})
+		}
+		exitBlock := m.NewBlock()
+
+		// Pré-crée les nœuds Phi pour tout bloc atteignable ayant >1 prédécesseur ou une arête arrière
+		blkPhis := make([]*dxilBlockPhis, len(cfgBlocks))
+		for i := range cfgBlocks {
+			cb := &cfgBlocks[i]
+			if !cb.reachable {
+				continue
+			}
+			needPhi := false
+			if i == 0 {
+				needPhi = entryHasPred
+			} else if len(cb.preds) > 1 || (len(cb.preds) == 1 && cb.preds[0] >= i) {
+				needPhi = true
+			}
+			if needPhi {
+				blkPhis[i] = allocBlockPhis(m, sh.T.I32, sh.T.I1, sh.T.F32, cb.dxBlock, dirty)
+			}
+		}
+
+		exitStates := make([]dxilRegState, len(cfgBlocks))
+		var exitPreds []int
+
+		for i := range cfgBlocks {
+			cb := &cfgBlocks[i]
+			if !cb.reachable {
+				continue
+			}
+			b = cb.dxBlock
+			if blkPhis[i] != nil {
+				loadState(overlayPhis(entryState, blkPhis[i]))
+			} else if i == 0 {
+				loadState(entryState)
+			} else if len(cb.preds) == 1 {
+				loadState(exitStates[cb.preds[0]])
+			} else {
+				loadState(entryState)
+			}
+
+			// Émet toutes les instructions du bloc sauf le terminateur SOPP final
+			endEmit := cb.end
+			if cb.termOp != 0 {
+				endEmit = cb.end - 1
+			}
+			for idx := cb.start; idx < endEmit; idx++ {
+				emitOneInst(insts[idx])
+			}
+			if cb.termOp != 0 {
+				lowered++
+			}
+			exitStates[i] = snapState()
+
+			// Termine le bloc DXIL selon son terminateur RDNA2
+			resolveDX := func(blkIdx int) int {
+				if blkIdx < 0 || blkIdx >= len(cfgBlocks) || !cfgBlocks[blkIdx].reachable {
+					return exitBlock
+				}
+				return cfgBlocks[blkIdx].dxBlock
+			}
+			switch cb.termOp {
+			case 0x01: // s_endpgm
+				m.Terminate(b, dxil.Term{Kind: dxil.TermBr, True: exitBlock})
+				exitPreds = append(exitPreds, i)
+			case 0x02: // s_branch
+				t := resolveDX(cb.targetBlk)
+				m.Terminate(b, dxil.Term{Kind: dxil.TermBr, True: t})
+				if t == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			case 0x04: // s_cbranch_scc0 (saute si scc == 0)
+				t, f := resolveDX(cb.fallBlk), resolveDX(cb.targetBlk)
+				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: scc, True: t, False: f})
+				if t == exitBlock || f == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			case 0x05: // s_cbranch_scc1 (saute si scc == 1)
+				t, f := resolveDX(cb.targetBlk), resolveDX(cb.fallBlk)
+				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: scc, True: t, False: f})
+				if t == exitBlock || f == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			case 0x06: // s_cbranch_vccz (saute si vcc == 0)
+				t, f := resolveDX(cb.fallBlk), resolveDX(cb.targetBlk)
+				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: vcc, True: t, False: f})
+				if t == exitBlock || f == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			case 0x07: // s_cbranch_vccnz (saute si vcc == 1)
+				t, f := resolveDX(cb.targetBlk), resolveDX(cb.fallBlk)
+				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: vcc, True: t, False: f})
+				if t == exitBlock || f == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			case 0x08: // s_cbranch_execz (saute si exec == 0)
+				t, f := resolveDX(cb.fallBlk), resolveDX(cb.targetBlk)
+				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: execMask, True: t, False: f})
+				if t == exitBlock || f == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			case 0x09: // s_cbranch_execnz (saute si exec == 1)
+				t, f := resolveDX(cb.targetBlk), resolveDX(cb.fallBlk)
+				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: execMask, True: t, False: f})
+				if t == exitBlock || f == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			default: // chute vers bloc suivant ou sortie
+				t := resolveDX(cb.fallBlk)
+				m.Terminate(b, dxil.Term{Kind: dxil.TermBr, True: t})
+				if t == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			}
+		}
+
+		// Passe 3 : câblage complet de tous les nœuds Phi (y compris les back-edges de boucles)
+		for i := range cfgBlocks {
+			if blkPhis[i] == nil {
+				continue
+			}
+			var predBlocks []int
+			var predStates []dxilRegState
+			if i == 0 && entryHasPred {
+				predBlocks = append(predBlocks, sh.Entry)
+				predStates = append(predStates, entryState)
+			}
+			for _, p := range cfgBlocks[i].preds {
+				if cfgBlocks[p].reachable {
+					predBlocks = append(predBlocks, cfgBlocks[p].dxBlock)
+					predStates = append(predStates, exitStates[p])
+				}
+			}
+			wireBlockPhis(m, blkPhis[i], predBlocks, predStates)
+		}
+
+		// Fusion des sorties (expPos / expParam / expMRT) dans exitBlock
+		b = exitBlock
+		if len(exitPreds) == 1 {
+			loadState(exitStates[exitPreds[0]])
+		} else if len(exitPreds) > 1 {
+			exitPhis := allocExportPhis(m, sh.T.F32, exitBlock, dirty)
+			predBlocks := make([]int, len(exitPreds))
+			predStates := make([]dxilRegState, len(exitPreds))
+			for k, p := range exitPreds {
+				predBlocks[k] = cfgBlocks[p].dxBlock
+				predStates[k] = exitStates[p]
+			}
+			wireExportPhis(m, exitPhis, predBlocks, predStates)
+			loadState(overlayPhis(entryState, exitPhis))
+		} else {
+			loadState(entryState)
+		}
+	}
+
 	if stg == dxil.StageVS {
 		paramIdx := 0
 		for sigID, el := range sh.Outputs {

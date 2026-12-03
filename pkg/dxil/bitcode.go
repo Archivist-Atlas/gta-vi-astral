@@ -189,9 +189,10 @@ const (
 	opCmpXchg
 )
 
-type phiIncoming struct {
-	val   V
-	block int
+// PhiIncoming associe une valeur SSA entrante au bloc prédécesseur d'un nœud Phi.
+type PhiIncoming struct {
+	Val   V
+	Block int
 }
 
 type instDef struct {
@@ -205,7 +206,7 @@ type instDef struct {
 	extract  uint32
 	funcID   uint32
 	args     []V
-	incoming []phiIncoming
+	incoming []PhiIncoming
 	gepTy    Ty
 }
 
@@ -394,7 +395,12 @@ func (m *Module) NewBlock() int {
 	return id
 }
 
-func (m *Module) Terminate(b int, t Term) { m.blocks[b].term = t }
+func (m *Module) Terminate(b int, t Term) {
+	if t.Kind == TermCondBr && t.True == t.False {
+		t = Term{Kind: TermBr, True: t.True}
+	}
+	m.blocks[b].term = t
+}
 
 func (m *Module) pushInst(b int, inst instDef) V {
 	id := uint32(len(m.insts))
@@ -432,8 +438,8 @@ func (m *Module) Call(b int, fn V, args []V) V {
 func (m *Module) Phi(b int, ty Ty) V {
 	return m.pushInst(b, instDef{ty: ty, kind: opPhi})
 }
-func (m *Module) SetPhi(phi V, incoming []phiIncoming) {
-	m.insts[phi.ID].incoming = append([]phiIncoming(nil), incoming...)
+func (m *Module) SetPhi(phi V, incoming []PhiIncoming) {
+	m.insts[phi.ID].incoming = append([]PhiIncoming(nil), incoming...)
 }
 
 // Global déclare une variable globale (ex: mémoire partagée LDS en address space 3).
@@ -721,8 +727,8 @@ func (m *Module) Write() []byte {
 			}
 		case opPhi:
 			for _, inc := range inst.incoming {
-				if visited[inc.block] {
-					markVal(inc.val)
+				if inc.Block >= 0 && inc.Block < len(visited) && visited[inc.Block] {
+					markVal(inc.Val)
 				}
 			}
 		}
@@ -850,8 +856,8 @@ func (m *Module) Write() []byte {
 			rec := make([]uint64, 0, 1+2*len(inst.incoming))
 			rec = append(rec, uint64(inst.ty))
 			for _, inc := range inst.incoming {
-				if visited[inc.block] {
-					rec = append(rec, signedVBR(int64(curInstID)-int64(absID(inc.val))), blockPos[inc.block])
+				if inc.Block >= 0 && inc.Block < len(visited) && visited[inc.Block] {
+					rec = append(rec, signedVBR(int64(curInstID)-int64(absID(inc.Val))), blockPos[inc.Block])
 				}
 			}
 			w.record(16, rec)

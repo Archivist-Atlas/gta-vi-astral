@@ -129,12 +129,19 @@ type HostD3D12 struct {
 	ComputeRootSig uintptr
 	ComputeUAVBuf  uintptr
 	ComputeUAVGPU  uint64
-	SRVHeap        uintptr
-	SRVCPUStart    uintptr
-	SRVGPUStart    uintptr
-	SRVStride      uintptr
-	SamplerHeap    uintptr
-	NextSRVSlot     uint32
+	SRVHeap           uintptr
+	SRVCPUStart       uintptr
+	SRVGPUStart       uintptr
+	NullSRVGPU        uintptr
+	SRVStride         uintptr
+	SamplerHeap       uintptr
+	BindlessBuf       uintptr
+	BindlessBufPtr    uintptr
+	BindlessBufGPU    uint64
+	bindlessUploadOff uint64
+	BindlessHashes    []uint64
+	bindlessLogged    bool
+	NextSRVSlot       uint32
 	NextRTVSlot     uint32
 	TexCache        map[uint64]*hostTexEntry
 	RTCache         map[uint64]*hostRTEntry
@@ -639,9 +646,18 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			// ID3D12GraphicsCommandList::ClearRenderTargetView (slot 48)
 			_ = comCall(h.CmdList, 48, rtv, uintptr(unsafe.Pointer(&clearColor[0])), 0, 0)
 
-			// Rejeu matériel des Compute Shaders (Dispatch) sur le GPU Windows hôte
+			// Rejeu matériel des Compute Shaders (Dispatch) sur le GPU Windows hôte (avec heaps SM 6.6 Bindless liés !)
 			if len(dispatches) > 0 && h.ComputeRootSig != 0 && h.ComputeUAVGPU != 0 {
-				_ = comCall(h.CmdList, 29, h.ComputeRootSig) // SetComputeRootSignature
+				if h.SRVHeap != 0 {
+					if h.SamplerHeap != 0 {
+						heaps := [2]uintptr{h.SRVHeap, h.SamplerHeap}
+						_ = comCall(h.CmdList, 28, 2, uintptr(unsafe.Pointer(&heaps[0]))) // SetDescriptorHeaps (SRV + Sampler SM 6.6)
+					} else {
+						heaps := [1]uintptr{h.SRVHeap}
+						_ = comCall(h.CmdList, 28, 1, uintptr(unsafe.Pointer(&heaps[0])))
+					}
+				}
+				_ = comCall(h.CmdList, 29, h.ComputeRootSig)            // SetComputeRootSignature
 				_ = comCall(h.CmdList, 41, 1, uintptr(h.ComputeUAVGPU)) // SetComputeRootUnorderedAccessView(param=1, u0)
 				for idxCS, cs := range dispatches {
 					if cs.HostPSO == 0 || cs.X == 0 || cs.Y == 0 || cs.Z == 0 {
@@ -691,11 +707,11 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 				}
 				_ = comCall(h.CmdList, 30, h.ReplayRootSig) // SetGraphicsRootSignature
-				if h.SRVGPUStart != 0 {
-					_ = comCall(h.CmdList, 32, 1, h.SRVGPUStart) // t0
-					_ = comCall(h.CmdList, 32, 3, h.SRVGPUStart) // t1
-					_ = comCall(h.CmdList, 32, 4, h.SRVGPUStart) // t2
-					_ = comCall(h.CmdList, 32, 5, h.SRVGPUStart) // t3
+				if h.NullSRVGPU != 0 {
+					_ = comCall(h.CmdList, 32, 1, h.NullSRVGPU) // t0
+					_ = comCall(h.CmdList, 32, 3, h.NullSRVGPU) // t1
+					_ = comCall(h.CmdList, 32, 4, h.NullSRVGPU) // t2
+					_ = comCall(h.CmdList, 32, 5, h.NullSRVGPU) // t3
 				}
 				total := uint32(len(draws))
 				if presentVA != 0 {
@@ -768,8 +784,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						if useOffscreenRT && d.TargetVA != 0 && !isBackbuffer(d.TargetVA) {
 							if rt := h.ensureHostRT(d.TargetVA); rt != nil {
 								if rt.state != 0x4 {
-									if h.SRVGPUStart != 0 {
-										_ = comCall(h.CmdList, 32, 1, h.SRVGPUStart)
+									if h.NullSRVGPU != 0 {
+										_ = comCall(h.CmdList, 32, 1, h.NullSRVGPU)
 									}
 									br := d3d12ResourceBarrier{Resource: rt.res, Subresource: 0xFFFFFFFF, StateBefore: rt.state, StateAfter: 0x4 /* RENDER_TARGET */}
 									_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br)))
@@ -810,8 +826,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								return 0
 							}
 							if rt.state != 0x4 {
-								if h.SRVGPUStart != 0 {
-									_ = comCall(h.CmdList, 32, 1, h.SRVGPUStart)
+								if h.NullSRVGPU != 0 {
+									_ = comCall(h.CmdList, 32, 1, h.NullSRVGPU)
 								}
 								br := d3d12ResourceBarrier{Resource: rt.res, Subresource: 0xFFFFFFFF, StateBefore: rt.state, StateAfter: 0x4 /* RENDER_TARGET */}
 								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br)))
@@ -899,8 +915,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						if srvGPU != 0 {
 							_ = comCall(h.CmdList, 32, 1, srvGPU) // SetGraphicsRootDescriptorTable(param=1, t0)
 						}
-					} else if h.SRVGPUStart != 0 {
-						_ = comCall(h.CmdList, 32, 1, h.SRVGPUStart)
+					} else if h.NullSRVGPU != 0 {
+						_ = comCall(h.CmdList, 32, 1, h.NullSRVGPU)
 					}
 				srvBound:
 					// Liaison des SRV supplémentaires t1..t3 (params 3..5) — priorité aux RenderTargets offscreen (ex: masque scroll Scaleform)
@@ -923,8 +939,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								continue
 							}
 						}
-						if h.SRVGPUStart != 0 {
-							_ = comCall(h.CmdList, 32, paramIdx, h.SRVGPUStart)
+						if h.NullSRVGPU != 0 {
+							_ = comCall(h.CmdList, 32, paramIdx, h.NullSRVGPU)
 						}
 					}
 					if h.GammaCompositePSO != 0 && d.HostPSO == h.GammaCompositePSO && !d.Indexed && d.VertexCount == 3 {

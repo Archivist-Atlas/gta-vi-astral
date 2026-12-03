@@ -83,3 +83,42 @@ func TestEmitDXILRDNA2ComputeLDSAndMUBUF(t *testing.T) {
 	}
 	t.Logf("RDNA2 CS (LDS + MUBUF + WaveReadLaneFirst) -> DXIL SM 6.6 pur Go OK : %d/%d ins, %d octets DXBC", out.LoweredInsts, out.TotalInsts, len(out.Bytecode))
 }
+
+func TestEmitDXILRDNA2CFGLoopAndBranch(t *testing.T) {
+	// Programme RDNA2 CS avec vraie boucle (s_cmp_lt_u32 + s_cbranch_scc1 back-edge) + MUBUF store
+	code := make([]byte, 0, 64)
+	w := func(u uint32) {
+		var b [4]byte
+		binary.LittleEndian.PutUint32(b[:], u)
+		code = append(code, b[:]...)
+	}
+	// PC 0:  SOPK s_movk_i32 s4, 0
+	w((0b1011 << 28) | (0x00 << 23) | (4 << 16) | 0)
+	// PC 4:  VOP1 v_mov_b32 v3, 0
+	w((0b0111111 << 25) | (3 << 17) | (0x01 << 9) | 128)
+	// PC 8 (loop header): VOP2 v_add_nc_u32 v3, v3, v0
+	w((0x25 << 25) | (3 << 17) | (0 << 9) | (256 + 3))
+	// PC 12: SOPK s_addk_i32 s4, 1
+	w((0b1011 << 28) | (0x0F << 23) | (4 << 16) | 1)
+	// PC 16: SOPC s_cmp_lt_u32 s4, 8 (op=0x0A, src0=4, src1=128+8=136)
+	w((0b101111110 << 23) | (0x0A << 16) | (136 << 8) | 4)
+	// PC 20: SOPP s_cbranch_scc1 -4 (target = 20 + 4 - 16 = 8)
+	w((0b101111111 << 23) | (0x05 << 16) | 0xFFFC)
+	// PC 24 (exit): MUBUF buffer_store_dword v3, v0, s[0:3], 0 (op=0x1C)
+	w((0b111000 << 26) | (0x1C << 18))
+	w((128 << 24) | (0 << 16) | (3 << 8) | 0)
+	// PC 32: s_endpgm
+	w((0b101111111 << 23) | (0x01 << 16))
+
+	out, err := EmitDXIL(&Container{}, NativeProgram{Stage: StageCS, Code: code})
+	if err != nil {
+		t.Fatalf("EmitDXIL CS Loop échoué : %v", err)
+	}
+	if out.UnsupportedOps != 0 {
+		t.Fatalf("ops non supportés inattendus dans CS Loop : %v", out.MissingOps)
+	}
+	if len(out.Bytecode) < 128 || string(out.Bytecode[:4]) != "DXBC" {
+		t.Fatalf("conteneur CS Loop DXIL invalide (len=%d)", len(out.Bytecode))
+	}
+	t.Logf("RDNA2 CS Loop CFG+Phi -> DXIL SM 6.6 pur Go OK : %d/%d ins, %d octets DXBC", out.LoweredInsts, out.TotalInsts, len(out.Bytecode))
+}

@@ -174,14 +174,24 @@ func isGuestWritable(addr uintptr, sz uint64) bool {
 	return true
 }
 
+type guestHeapInfo struct {
+	baseAddr      uintptr
+	heapType      uint32
+	numDescs      uint32
+	shaderVisible bool
+}
+
 // d3d12xState centralise les objets COM Xbox Series D3D12.X créés pendant le boot.
 type d3d12xState struct {
-	mu              sync.Mutex
-	deviceObj       uintptr
-	nextHeapBase    atomic.Uint64
-	nextGPUAddr     atomic.Uint64
-	fenceWaiters    map[uintptr][]fenceWaiter
-	heapBases       map[uintptr]uint64
+	mu                      sync.Mutex
+	deviceObj               uintptr
+	nextHeapBase            atomic.Uint64
+	nextGPUAddr             atomic.Uint64
+	fenceWaiters            map[uintptr][]fenceWaiter
+	heapBases               map[uintptr]uint64
+	heapInfos               map[uintptr]guestHeapInfo
+	activeBindlessHeapBase  uintptr
+	activeBindlessHeapCount uint32
 	resGPUAddrs     map[uintptr]uint64
 	resDescs        map[uintptr]xgResourceDesc
 	rtvResources    map[uintptr]uintptr
@@ -245,6 +255,7 @@ func newD3D12XDevice() uintptr {
 	st := &d3d12xState{
 		fenceWaiters:   make(map[uintptr][]fenceWaiter),
 		heapBases:      make(map[uintptr]uint64),
+		heapInfos:      make(map[uintptr]guestHeapInfo),
 		resGPUAddrs:    make(map[uintptr]uint64),
 		resDescs:       make(map[uintptr]xgResourceDesc),
 		rtvResources:   make(map[uintptr]uintptr),
@@ -641,6 +652,13 @@ func newD3D12XDevice() uintptr {
 			dumpPath := os.TempDir() + "\\astral_3d_frame.txt"
 			_ = os.WriteFile(dumpPath, []byte(sb.String()), 0o644)
 			slog.Info("ASTRAL_3D_FRAME capturée", "frame", n, "draws", len(draws), "path", dumpPath, "slots", slotsSummary)
+		}
+		st.mu.Lock()
+		bBase := st.activeBindlessHeapBase
+		bCount := st.activeBindlessHeapCount
+		st.mu.Unlock()
+		if bBase != 0 && bCount > 0 {
+			gpu.SyncHostBindlessHeap(bBase, bCount, isGuestReadable)
 		}
 		gpu.PresentHostFrame(0, clr, presentVA, nil, 0, 0, 0, dispatches, draws...)
 		return hresultOK
@@ -1181,9 +1199,45 @@ func newD3D12XDevice() uintptr {
 	psoCompileSem := make(chan struct{}, psoWorkers)
 	compileGuestPSO := func(psoObj uintptr, gp *guestPSO) {
 		if gp.hasCS && !gp.hasVS {
-			// Ne pas compiler/exécuter les Compute PSO invités sur le GPU hôte tant que leur UAV
-			// n'est pas relié aux passes graphiques : les gros CS 3D (2000-4000 ins) saturaient
-			// D3DCompile et provoquaient des TDR GPU (2s/trame -> watchdog 0x4D8BD421).
+			// Compilation pure Go RDNA2 -> DXIL SM 6.6 Bindless (zéro FXC, ~2 ms/shader, CFG+Phi+LDS+Barrier)
+			st.mu.Lock()
+			csData := st.dxbcBlobs[gp.csHash]
+			st.mu.Unlock()
+			if len(csData) < 32 {
+				return
+			}
+			go func() {
+				psoCompileSem <- struct{}{}
+				defer func() { <-psoCompileSem }()
+				csC, err := shader.ParseDXBC(csData)
+				if err != nil {
+					return
+				}
+				csProgs, err := shader.ExtractNativePrograms(csC)
+				if err != nil || len(csProgs) == 0 {
+					return
+				}
+				csDX, err := shader.EmitDXIL(csC, csProgs[0])
+				if err != nil || len(csDX.Bytecode) == 0 {
+					return
+				}
+				hPSO, cerr := gpu.CreateHostComputePSOFromDXIL(csDX.Bytecode)
+				if cerr != nil || hPSO == 0 {
+					slog.Warn("Compute DXIL SM 6.6 rejeté",
+						"guestPSO", fmt.Sprintf("0x%X", psoObj),
+						"cs", fmt.Sprintf("%d/%d ins (%dB)", csDX.LoweredInsts, csDX.TotalInsts, len(csDX.Bytecode)),
+						"err", cerr)
+					return
+				}
+				st.mu.Lock()
+				gp.hostPSO = hPSO
+				st.mu.Unlock()
+				gpu.ReportWorldShaderCompiled()
+				slog.Info("Compute PSO RDNA2->DXIL SM 6.6 pur Go compilé",
+					"guestPSO", fmt.Sprintf("0x%X", psoObj),
+					"hostPSO", fmt.Sprintf("0x%X", hPSO),
+					"cs", fmt.Sprintf("%d/%d ins (%dB)", csDX.LoweredInsts, csDX.TotalInsts, len(csDX.Bytecode)))
+			}()
 			return
 		}
 		if !gp.hasVS || !gp.hasPS {
@@ -1225,7 +1279,8 @@ func newD3D12XDevice() uintptr {
 			// Pour les shaders 3D (sans InputLayout Scaleform/UI ou gros shaders > 512 octets de code RDNA2),
 			// traduire directement RDNA2 -> DXIL SM 6.6 en pur Go (SSA, ~2 ms/shader, zéro FXC/DXC, 256 VGPRs & Bindless).
 			// Les petits shaders UI/Scaleform/Artworks restent sur le chemin HLSL éprouvé.
-			is3DShader := !asyncLarge && (len(gp.inputElems) == 0 || len(vsProgs[0].Code) > 512 || len(psProgs[0].Code) > 512)
+			is3DShader := (!asyncLarge && (len(gp.inputElems) == 0 || len(vsProgs[0].Code) > 512 || len(psProgs[0].Code) > 512)) ||
+				len(vsProgs[0].Code) > 1024 || len(psProgs[0].Code) > 1024
 			if is3DShader {
 				vsDX, verr := shader.EmitDXIL(vsC, vsProgs[0])
 				psDX, perr := shader.EmitDXIL(psC, psProgs[0])
@@ -1745,6 +1800,23 @@ func newD3D12XDevice() uintptr {
 		}
 		return 0
 	})
+	cbListSetDescriptorHeaps := syscall.NewCallback(func(this, numHeapsArg, heapsPtr uintptr) uintptr {
+		listSlotHits[32].Add(1)
+		n := uint32(numHeapsArg)
+		if n == 0 || n > 4 || heapsPtr < 0x10000 || heapsPtr >= 0x800000000000 || !isGuestReadable(heapsPtr, uint64(n)*8) {
+			return 0
+		}
+		heaps := unsafe.Slice((*uintptr)(osPtr(heapsPtr)), n)
+		st.mu.Lock()
+		for _, hObj := range heaps {
+			if hi, ok := st.heapInfos[hObj]; ok && hi.heapType == 0 && hi.baseAddr >= 0x10000 && hi.numDescs > 0 {
+				st.activeBindlessHeapBase = hi.baseAddr
+				st.activeBindlessHeapCount = hi.numDescs
+			}
+		}
+		st.mu.Unlock()
+		return 0
+	})
 	cmdListSlots[10] = cbListReset               // Reset
 	cmdListSlots[12] = cbListDrawInst            // DrawInstanced
 	cmdListSlots[13] = cbListDrawIdx             // DrawIndexedInstanced
@@ -1752,6 +1824,7 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[16] = cbListCopyTexRegion       // CopyTextureRegion
 	cmdListSlots[20] = cbListSetTopo             // IASetPrimitiveTopology
 	cmdListSlots[25] = cbListSetPSO              // SetPipelineState
+	cmdListSlots[32] = cbListSetDescriptorHeaps  // SetDescriptorHeaps (Xbox #32 = PC #28)
 	cmdListSlots[35] = cbListSetComputeRootTable // SetComputeRootDescriptorTable (Xbox #35 = PC #31)
 	cmdListSlots[36] = cbListSetRootTable        // SetGraphicsRootDescriptorTable (Xbox #36 = PC #32)
 	cmdListSlots[41] = cbListSetComputeRootCBV   // SetComputeRootConstantBufferView (Xbox #41 = PC #37)
@@ -1878,10 +1951,14 @@ func newD3D12XDevice() uintptr {
 		var baseAddr uintptr
 		numDescs := uintptr(4096)
 		stride := uintptr(128)
+		var heapType uint32
+		var shaderVisible bool
 		var placementAddr uint64
 		if descPtr != 0 {
-			heapType := *(*uint32)(osPtr(descPtr))
+			heapType = *(*uint32)(osPtr(descPtr))
 			n := *(*uint32)(osPtr(descPtr + 4))
+			flags := *(*uint32)(osPtr(descPtr + 8))
+			shaderVisible = (flags & 1) != 0
 			if isGuestReadable(descPtr+16, 8) {
 				placementAddr = *(*uint64)(osPtr(descPtr + 16))
 			}
@@ -1915,6 +1992,16 @@ func newD3D12XDevice() uintptr {
 			*(*uintptr)(osPtr(obj)) = descHeapVtable
 			st.mu.Lock()
 			st.heapBases[obj] = uint64(baseAddr)
+			st.heapInfos[obj] = guestHeapInfo{
+				baseAddr:      baseAddr,
+				heapType:      heapType,
+				numDescs:      uint32(numDescs),
+				shaderVisible: shaderVisible,
+			}
+			if heapType == 0 && shaderVisible && numDescs >= 1024 && st.activeBindlessHeapBase == 0 {
+				st.activeBindlessHeapBase = baseAddr
+				st.activeBindlessHeapCount = uint32(numDescs)
+			}
 			st.mu.Unlock()
 		}
 		return obj
@@ -2844,10 +2931,17 @@ func newD3D12XDevice() uintptr {
 	cbCreateUAV := syscall.NewCallback(func(this, res, counter, descPtr, handle uintptr) uintptr {
 		slog.Debug("D3D12DeviceX!CreateUAV", "res", fmt.Sprintf("0x%X", res), "handle", fmt.Sprintf("0x%X", handle))
 		if handle >= 0x10000 {
+			var va uint64
+			if res != 0 {
+				st.mu.Lock()
+				va = st.resGPUAddrs[res]
+				st.mu.Unlock()
+			}
 			*(*uint32)(osPtr(handle + 0)) = 0x55415631 // "UAV1"
 			*(*uint32)(osPtr(handle + 4)) = 1
 			*(*uintptr)(osPtr(handle + 8)) = res
 			*(*uintptr)(osPtr(handle + 16)) = counter
+			*(*uint64)(osPtr(handle + 24)) = va
 		}
 		return 0
 	})

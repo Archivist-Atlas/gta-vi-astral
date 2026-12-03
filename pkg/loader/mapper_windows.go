@@ -109,6 +109,7 @@ func MapAndBind(opts MapOptions) (*LiveSession, error) {
 		Info: prepared.Info,
 	}
 	hle.SetMainImageBase(base)
+	patchGPUWatchdog(base, prepared.Info.SizeOfImage)
 	sess := &LiveSession{
 		Main:          mainMod,
 		Modules:       []*MappedModule{mainMod},
@@ -142,6 +143,38 @@ func MapAndBind(opts MapOptions) (*LiveSession, error) {
 
 	installVEH(sess)
 	return sess, nil
+}
+
+// patchGPUWatchdog neutralise proprement les deux branches d'arrêt du watchdog GPU 30 s RAGE
+// (heartbeat figé > 30 s ou timestamp trop ancien) en remplaçant les sauts conditionnels par NOP NOP,
+// uniquement lorsque l'image contient exactement les octets attendus (équivalent SCARLETT_NO_WATCHDOG=1).
+func patchGPUWatchdog(base uintptr, imageSize uint32) {
+	sites := []struct {
+		rva uint32
+		old [2]byte
+	}{
+		{rva: 0x2215C70, old: [2]byte{0x74, 0x04}},
+		{rva: 0x2215BDC, old: [2]byte{0x73, 0x2E}},
+	}
+	for _, s := range sites {
+		if uint64(s.rva)+2 > uint64(imageSize) {
+			continue
+		}
+		addr := base + uintptr(s.rva)
+		cur := unsafe.Slice((*byte)(ptrFromAddr(addr)), 2)
+		if cur[0] != s.old[0] || cur[1] != s.old[1] {
+			continue
+		}
+		oldProt, err := virtualProtect(addr, 2, pageExecuteReadWrite)
+		if err != nil {
+			slog.Warn("patchGPUWatchdog: VirtualProtect échoué", "rva", fmt.Sprintf("0x%X", s.rva), "err", err)
+			continue
+		}
+		cur[0] = 0x90
+		cur[1] = 0x90
+		_, _ = virtualProtect(addr, 2, oldProt)
+		slog.Info("Watchdog GPU 30s RAGE neutralisé (NOP NOP)", "rva", fmt.Sprintf("0x%X", s.rva))
+	}
 }
 
 func (s *LiveSession) bindModule(mod *MappedModule, titleDir, imgDir string, opts MapOptions, thunks *ThunkBlock) error {

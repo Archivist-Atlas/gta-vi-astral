@@ -225,4 +225,50 @@ func TestDXILHardwareCreatePSOOnWindowsD3D12(t *testing.T) {
 	}
 	defer comCallTest(gfxPSO, 2)
 	t.Logf("SUCCÈS MATÉRIEL D3D12 : Graphics PSO DXIL SM 6.6 VS+PS accepté (vs=%d, ps=%d, pso=0x%X)", len(vsBC), len(psBC), gfxPSO)
+
+	// 3. Test Compute Shader SM 6.6 avec boucle CFG + nœud Phi (back-edge) + LDS + Barrier !
+	loopCS := NewShader(StageCS)
+	loopCS.Threads = [3]uint32{64, 1, 1}
+	m := loopCS.M
+	entry := loopCS.Entry
+	hdr := m.NewBlock()
+	body := m.NewBlock()
+	exit := m.NewBlock()
+
+	tidL := loopCS.ThreadID(entry, 0)
+	uavH := loopCS.CreateHandleFromHeap(entry, m.I32(0), false, false, 11|0x1000, 0)
+	lds, ldsTy := loopCS.DeclareLDS("lds", 64)
+	m.Terminate(entry, Term{Kind: TermBr, True: hdr})
+
+	idxPhi := m.Phi(hdr, loopCS.T.I32)
+	accPhi := m.Phi(hdr, loopCS.T.I32)
+	cond := m.Cmp(hdr, PredULTI, idxPhi, m.I32(8))
+	m.Terminate(hdr, Term{Kind: TermCondBr, Cond: cond, True: body, False: exit})
+
+	nextIdx := m.Bin(body, BinAdd, idxPhi, m.I32(1))
+	nextAcc := m.Bin(body, BinAdd, accPhi, tidL)
+	m.Terminate(body, Term{Kind: TermBr, True: hdr})
+
+	m.SetPhi(idxPhi, []PhiIncoming{{Val: m.I32(0), Block: entry}, {Val: nextIdx, Block: body}})
+	m.SetPhi(accPhi, []PhiIncoming{{Val: m.I32(0), Block: entry}, {Val: nextAcc, Block: body}})
+
+	ldsPtr := m.Gep(exit, ldsTy, lds, m.I32(0), m.Bin(exit, BinAnd, tidL, m.I32(63)))
+	m.Store(exit, ldsPtr, accPhi)
+	loopCS.Barrier(exit, 3)
+	loaded := m.Load(exit, ldsPtr)
+	loopCS.RawBufferStoreI32(exit, uavH, m.Bin(exit, BinShl, tidL, m.I32(2)), loaded, m.Undef(loopCS.T.I32), m.Undef(loopCS.T.I32), m.Undef(loopCS.T.I32), 1)
+	m.Terminate(exit, Term{Kind: TermRet})
+	loopBC := loopCS.Finish()
+
+	loopDesc := computePSODesc{
+		RootSignature: rootSig,
+		CS:            bytecode{Ptr: uintptr(unsafe.Pointer(&loopBC[0])), Len: uintptr(len(loopBC))},
+	}
+	var loopPSO uintptr
+	hr = comCallTest(dev, 11, uintptr(unsafe.Pointer(&loopDesc)), uintptr(unsafe.Pointer(&iidPSO[0])), uintptr(unsafe.Pointer(&loopPSO)))
+	if int32(hr) < 0 || loopPSO == 0 {
+		t.Fatalf("CreateComputePipelineState(DXIL SM 6.6 Loop+Phi+LDS+Barrier) rejeté par le pilote D3D12 (hr=0x%08X, len=%d)", uint32(hr), len(loopBC))
+	}
+	defer comCallTest(loopPSO, 2)
+	t.Logf("SUCCÈS MATÉRIEL D3D12 : Compute PSO DXIL SM 6.6 Loop+Phi+LDS+Barrier accepté (len=%d, pso=0x%X)", len(loopBC), loopPSO)
 }

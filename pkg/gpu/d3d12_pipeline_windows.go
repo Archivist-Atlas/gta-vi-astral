@@ -729,8 +729,9 @@ func (h *HostD3D12) initReplayPipeline() {
 		h.SRVCPUStart = cpuStart
 		h.SRVGPUStart = gpuStart
 		h.SRVStride = comCall(h.Device, 15, 0 /* CBV_SRV_UAV */)
-		slog.Info("Host D3D12 SRVHeap initialisé", "cpuStart", fmt.Sprintf("0x%X", cpuStart), "gpuStart", fmt.Sprintf("0x%X", gpuStart), "stride", h.SRVStride)
-		h.NextSRVSlot = 1
+		h.NullSRVGPU = gpuStart + uintptr(DefaultNullSRVSlot)*h.SRVStride
+		slog.Info("Host D3D12 SRVHeap initialisé", "cpuStart", fmt.Sprintf("0x%X", cpuStart), "gpuStart", fmt.Sprintf("0x%X", gpuStart), "stride", h.SRVStride, "bindlessSlots", BindlessMaxSlots)
+		h.NextSRVSlot = FirstCacheSRVSlot
 		h.TexCache = make(map[uint64]*hostTexEntry)
 		h.RTCache = make(map[uint64]*hostRTEntry)
 		h.NextRTVSlot = 2
@@ -740,8 +741,10 @@ func (h *HostD3D12) initReplayPipeline() {
 			Shader4ComponentMapping: 0x1688, // DEFAULT
 			MipLevels:               1,
 		}
-		// ID3D12Device::CreateShaderResourceView (slot 18) avec pResource=NULL (null descriptor D3D12 légal)
+		// ID3D12Device::CreateShaderResourceView (slot 18) : null-descriptors en slot 0 et DefaultNullSRVSlot
 		_ = comCall(h.Device, 18, 0, uintptr(unsafe.Pointer(&srvDesc)), cpuStart)
+		_ = comCall(h.Device, 18, 0, uintptr(unsafe.Pointer(&srvDesc)), cpuStart+uintptr(DefaultNullSRVSlot)*h.SRVStride)
+		h.initBindlessMirror()
 	}
 
 	// Heap Sampler shader-visible (64 samplers : slot 0 = linéaire clamp pour SamplerDescriptorHeap[0] SM 6.6)
@@ -960,7 +963,7 @@ func (h *HostD3D12) uploadTexturePixels(res uintptr, tx *HostTextureUpload, fmtI
 // ensureHostTexture crée (ou retrouve et rafraîchit si modifiée) une Texture2D hôte + son SRV.
 func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 	if tx == nil || tx.GuestVA == 0 || tx.Width == 0 || tx.Height == 0 || tx.Width > 4096 || tx.Height > 4096 || h.SRVHeap == 0 || h.UploadTex == 0 || h.UploadTexPtr == 0 {
-		return h.SRVGPUStart
+		return h.NullSRVGPU
 	}
 	bpe, block, fmtID := DXGIFormatMetrics(tx.Format)
 	pixHash := fastPixelHash(tx.Pixels)
@@ -978,7 +981,7 @@ func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 		return e.srvGPU
 	}
 	if h.NextSRVSlot >= 65536 {
-		return h.SRVGPUStart
+		return h.NullSRVGPU
 	}
 	bw := (tx.Width + block - 1) / block
 	bh := (tx.Height + block - 1) / block
@@ -986,7 +989,7 @@ func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 	rowPitch := (srcRow + 255) &^ 255
 	needBytes := uint64(rowPitch) * uint64(bh)
 	if needBytes == 0 || needBytes > (32<<20) {
-		return h.SRVGPUStart
+		return h.NullSRVGPU
 	}
 	heapProps := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
 	texDesc := d3d12ResourceDesc{
@@ -1008,7 +1011,7 @@ func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 		uintptr(unsafe.Pointer(&guidID3D12Resource[0])),
 		uintptr(unsafe.Pointer(&res)),
 	)) < 0 || res == 0 {
-		return h.SRVGPUStart
+		return h.NullSRVGPU
 	}
 
 	// Détuilage RDNA2 -> linéaire puis copie dans le buffer staging UPLOAD + CopyTextureRegion
