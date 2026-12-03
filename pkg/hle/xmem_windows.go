@@ -47,15 +47,38 @@ type physAllocator struct {
 	nextPage          uintptr
 	pages             map[uintptr]physSlice
 	views             map[uintptr]physView
+	pageToBase        map[uintptr]uintptr // index O(1) : (addr >> 16) -> vBase dans views
 	unknownWriteWarns int
 }
 
 func newPhysAllocator() *physAllocator {
 	return &physAllocator{
-		nextPage: 0x100000, // 0 reste inutilisé, aligné sur 16 (PFN 4 KiB)
-		pages:    make(map[uintptr]physSlice),
-		views:    make(map[uintptr]physView),
+		nextPage:   0x100000, // 0 reste inutilisé, aligné sur 16 (PFN 4 KiB)
+		pages:      make(map[uintptr]physSlice),
+		views:      make(map[uintptr]physView),
+		pageToBase: make(map[uintptr]uintptr),
 	}
+}
+
+func (p *physAllocator) registerViewLocked(v physView) {
+	p.views[v.base] = v
+	for a := v.base; a < v.base+v.size; a += xmemPageSize {
+		p.pageToBase[a>>16] = v.base
+	}
+}
+
+func (p *physAllocator) unregisterViewLocked(vBase uintptr) (physView, bool) {
+	v, ok := p.views[vBase]
+	if !ok {
+		return physView{}, false
+	}
+	delete(p.views, vBase)
+	for a := v.base; a < v.base+v.size; a += xmemPageSize {
+		if p.pageToBase[a>>16] == vBase {
+			delete(p.pageToBase, a>>16)
+		}
+	}
+	return v, true
 }
 
 func (p *physAllocator) allocate(flags, countPtr, pagesPtr uintptr) uintptr {
@@ -114,30 +137,41 @@ func (p *physAllocator) unmapLocked(base, length uintptr) {
 	}
 	hProc, _, _ := k32GetCurrProc.Call()
 	end := base + length
-	type hitView struct {
-		vBase uintptr
-		v     physView
-	}
-	var hits []hitView
-	for vBase, v := range p.views {
-		if vBase < end && vBase+v.size > base {
-			hits = append(hits, hitView{vBase: vBase, v: v})
+	var hits []physView
+	if length == xmemPageSize {
+		// Chemin rapide O(1) (99 % des appels Scatter / CopyPageMappingsBatchX)
+		if vBase, ok := p.pageToBase[base>>16]; ok {
+			if v, okV := p.views[vBase]; okV {
+				hits = []physView{v}
+			}
+		}
+	} else {
+		seen := make(map[uintptr]struct{}, 4)
+		for a := base; a < end; a += xmemPageSize {
+			if vBase, ok := p.pageToBase[a>>16]; ok {
+				if _, dup := seen[vBase]; !dup {
+					seen[vBase] = struct{}{}
+					if v, okV := p.views[vBase]; okV {
+						hits = append(hits, v)
+					}
+				}
+			}
 		}
 	}
 	for _, h := range hits {
-		delete(p.views, h.vBase)
-		_, _, _ = kbaseUnmapViewOfFile2.Call(hProc, h.vBase, memPreservePlacehold)
+		p.unregisterViewLocked(h.base)
+		_, _, _ = kbaseUnmapViewOfFile2.Call(hProc, h.base, memPreservePlacehold)
 		// Préserve les tranches gauche et droite de la vue qui débordent de [base, end) :
 		// sinon démappage d'une page 64 KiB au milieu d'un bloc 64 Mo rend toute la zone non inscriptible !
-		if h.vBase < base {
-			p.mapRunLocked(h.vBase, base-h.vBase, h.v.slice)
+		if h.base < base {
+			p.mapRunLocked(h.base, base-h.base, h.slice)
 		}
-		if h.vBase+h.v.size > end {
+		if h.base+h.size > end {
 			rightSlice := physSlice{
-				section: h.v.slice.section,
-				index:   h.v.slice.index + (end-h.vBase)/xmemPageSize,
+				section: h.slice.section,
+				index:   h.slice.index + (end-h.base)/xmemPageSize,
 			}
-			p.mapRunLocked(end, (h.vBase+h.v.size)-end, rightSlice)
+			p.mapRunLocked(end, (h.base+h.size)-end, rightSlice)
 		}
 	}
 }
@@ -172,7 +206,7 @@ func (p *physAllocator) mapRunLocked(base, length uintptr, first physSlice) bool
 		_, _, _ = kbaseUnmapViewOfFile2.Call(hProc, view, memPreservePlacehold)
 		return false
 	}
-	p.views[base] = physView{base: base, size: length, slice: first}
+	p.registerViewLocked(physView{base: base, size: length, slice: first})
 	return true
 }
 
@@ -249,13 +283,16 @@ func xmemMapAlias(to, from, length uint64) bool {
 }
 
 func (p *physAllocator) findSliceLocked(addr uintptr) (physSlice, bool) {
-	for vBase, v := range p.views {
-		if addr >= vBase && addr < vBase+v.size {
-			pageOff := (addr - vBase) / xmemPageSize
-			return physSlice{section: v.slice.section, index: v.slice.index + pageOff}, true
-		}
+	vBase, ok := p.pageToBase[addr>>16]
+	if !ok {
+		return physSlice{}, false
 	}
-	return physSlice{}, false
+	v, ok := p.views[vBase]
+	if !ok || addr < vBase || addr >= vBase+v.size {
+		return physSlice{}, false
+	}
+	pageOff := (addr - vBase) / xmemPageSize
+	return physSlice{section: v.slice.section, index: v.slice.index + pageOff}, true
 }
 
 func (p *physAllocator) mapAlias(to, from, length uintptr) bool {
