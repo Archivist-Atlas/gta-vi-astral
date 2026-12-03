@@ -67,6 +67,7 @@ type HostDrawPass struct {
 	PassIndex        uint32
 	FrameNumber      uint32
 	HostPSO          uintptr
+	IsDXIL           bool   // true si HostPSO est un shader 3D DXIL SM 6.6 compilé (ne pas contourner par CopyResource)
 	TargetVA         uint64 // Adresse GPU invitée du RenderTarget 0 (0 ou presentVA = backbuffer)
 	ExtraTargetVAs   [3]uint64
 	NumTargets       uint32 // Nombre de RTV actifs (1..4 pour MRT G-Buffer)

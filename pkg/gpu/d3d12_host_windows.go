@@ -888,9 +888,10 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					if d.SRVGuestVA != 0 && d.SRVGuestVA != curTargetVA {
 						if srcRT, ok := h.RTCache[d.SRVGuestVA]; ok && srcRT != nil {
 							// Si ce draw est un composite plein écran (3 sommets) vers le backbuffer hôte OU un autre RT offscreen
-							// (ex: vidéo 4K YUV 0xB58000000 -> 0x105B7A0000 -> backbuffer), copier directement srcRT -> dstRes
-							// par CopyResource (évite la matrice de projection manquante du 2e CBV dans les VS 45/45 ins).
-							if !d.Indexed && d.VertexCount == 3 && (h.GammaCompositePSO == 0 || d.HostPSO != h.GammaCompositePSO) {
+							// (ex: vidéo 4K YUV 0xB58000000 -> 0x105B7A0000 -> backbuffer, ou passe post-process sans PSO compilé),
+							// copier directement srcRT -> dstRes par CopyResource. En revanche, les vrais shaders 3D DXIL SM 6.6
+							// compilés (d.IsDXIL && d.HostPSO != 0) s'exécutent réellement sur le GPU hôte avec srcRT lié en SRV t0 !
+							if !d.Indexed && d.VertexCount == 3 && !(d.IsDXIL && d.HostPSO != 0) && (h.GammaCompositePSO == 0 || d.HostPSO != h.GammaCompositePSO) {
 								var dstRes uintptr
 								var dstRT *hostRTEntry
 								if curTargetVA == 0 {
