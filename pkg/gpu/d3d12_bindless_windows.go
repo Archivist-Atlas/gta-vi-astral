@@ -5,6 +5,7 @@ package gpu
 import (
 	"fmt"
 	"log/slog"
+	"time"
 	"unsafe"
 )
 
@@ -84,12 +85,39 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		return
 	}
 
+	// Vérification unique de lisibilité du heap (évite des centaines de VirtualQuery par trame)
+	heapBytes := uint64(numDescs) * 32
+	if h.bindlessValidBase != guestHeapBase || h.bindlessValidBytes < heapBytes {
+		if !isReadable(guestHeapBase, heapBytes) {
+			return
+		}
+		h.bindlessValidBase = guestHeapBase
+		h.bindlessValidBytes = heapBytes
+	}
+
 	// Réinitialise l'anneau UPLOAD bindless à chaque début de synchronisation de trame
 	h.bindlessUploadOff = 0
 	bufSlice := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.BindlessBufPtr))), bindlessBufCap)
+	pageValidCache := make(map[uint64]bool, 64)
+	checkReadableCached := func(va uint64, sz uint32) bool {
+		p0 := va >> 16
+		p1 := (va + uint64(sz) - 1) >> 16
+		for p := p0; p <= p1; p++ {
+			ok, seen := pageValidCache[p]
+			if !seen {
+				ok = isReadable(uintptr(p<<16), 65536)
+				pageValidCache[p] = ok
+			}
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
 
+	tStart := time.Now()
 	var mirroredBuf, mirroredTex, mirroredUAV, dirtyCount uint32
-	const maxUpdatesPerFrame = 4096
+	const maxUpdatesPerFrame = 512
 
 	writeRawBufferSRV := func(slot uint32, guestVA uint64, byteLen uint32) bool {
 		if guestVA < 0x10000 || guestVA >= 0x800000000000 || byteLen == 0 {
@@ -98,15 +126,15 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		if byteLen < 16 {
 			byteLen = 16
 		}
-		if byteLen > 262144 {
-			byteLen = 262144
+		if byteLen > 65536 {
+			byteLen = 65536
 		}
 		byteLen = (byteLen + 15) &^ 15
 		off := (h.bindlessUploadOff + 15) &^ 15
 		if off+uint64(byteLen) > bindlessBufCap {
 			return false
 		}
-		if !isReadable(uintptr(guestVA), uint64(byteLen)) {
+		if !checkReadableCached(guestVA, byteLen) {
 			return false
 		}
 		src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&guestVA))), byteLen)
@@ -170,112 +198,101 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		return true
 	}
 
-	// Lecture sécurisée par blocs de 128 descripteurs (4 KiB = 1 page Windows)
-	for baseSlot := uint32(0); baseSlot < numDescs && dirtyCount < maxUpdatesPerFrame; baseSlot += 128 {
-		chunk := uint32(128)
-		if baseSlot+chunk > numDescs {
-			chunk = numDescs - baseSlot
+	// Parcours rapide en mémoire contiguë (zéro VirtualQuery par page) avec budget temps strict 2 ms/trame
+	for slot := uint32(0); slot < numDescs && dirtyCount < maxUpdatesPerFrame; slot++ {
+		if slot&255 == 0 && slot > 0 && time.Since(tStart) > 2*time.Millisecond {
+			break
 		}
-		pageAddr := guestHeapBase + uintptr(baseSlot)*32
-		if !isReadable(pageAddr, uint64(chunk)*32) {
+		p := guestHeapBase + uintptr(slot)*32
+		q := unsafe.Slice((*uint64)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), 4)
+		if q[0] == 0 && q[1] == 0 && q[2] == 0 && q[3] == 0 {
 			continue
 		}
-		for k := uint32(0); k < chunk && dirtyCount < maxUpdatesPerFrame; k++ {
-			slot := baseSlot + k
-			p := pageAddr + uintptr(k)*32
-			q := unsafe.Slice((*uint64)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), 4)
-			if q[0] == 0 && q[1] == 0 && q[2] == 0 && q[3] == 0 {
-				continue
-			}
-			w := unsafe.Slice((*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), 8)
-			magic := w[0]
+		hash := q[0] ^ (q[1] * 0x9e3779b97f4a7c15) ^ (q[2] * 0xbf58476d1ce4e5b9) ^ (q[3] * 0x94d049bb133111eb)
+		if hash == 0 {
+			hash = 1
+		}
+		if h.BindlessHashes[slot] == hash {
+			continue
+		}
+		w := unsafe.Slice((*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), 8)
+		magic := w[0]
 
-			// Pour les CBV/Buffers, le contenu pointé peut changer même si le descripteur reste identique ;
-			// on filtre les textures/UAV inchangés par hash 64-bit du descripteur.
-			hash := q[0] ^ (q[1] * 0x9e3779b97f4a7c15) ^ (q[2] * 0xbf58476d1ce4e5b9) ^ (q[3] * 0x94d049bb133111eb)
-			if hash == 0 {
-				hash = 1
+		switch magic {
+		case 0x43425631: // "CBV1" -> ByteAddressBuffer RAW SRV (CBV aligné 16 octets)
+			va := q[1]
+			sz := w[4]
+			if sz == 0 {
+				sz = 4096
+			}
+			if writeRawBufferSRV(slot, va, sz) {
+				h.BindlessHashes[slot] = hash
+				mirroredBuf++
+				dirtyCount++
+			} else {
+				h.BindlessHashes[slot] = hash
 			}
 
-			switch magic {
-			case 0x43425631: // "CBV1" -> ByteAddressBuffer RAW SRV (CBV aligné 16 octets)
-				va := q[1]
+		case 0x53525632: // "SRV2" (Buffer ou Texture2D)
+			va := q[1]
+			dim := w[6]
+			if dim == 1 { // Buffer SRV
 				sz := w[4]
 				if sz == 0 {
 					sz = 4096
 				}
 				if writeRawBufferSRV(slot, va, sz) {
-					h.BindlessHashes[slot] = hash
 					mirroredBuf++
 					dirtyCount++
 				}
-
-			case 0x53525632: // "SRV2" (Buffer ou Texture2D)
-				va := q[1]
-				dim := w[6]
-				if dim == 1 { // Buffer SRV
-					sz := w[4]
-					if sz == 0 {
-						sz = 4096
-					}
-					if writeRawBufferSRV(slot, va, sz) {
-						h.BindlessHashes[slot] = hash
-						mirroredBuf++
-						dirtyCount++
-					}
-				} else if dim == 3 { // Texture2D SRV
-					if h.BindlessHashes[slot] == hash {
-						continue
-					}
-					if writeTex2DSRV(slot, va) {
-						h.BindlessHashes[slot] = hash
-						mirroredTex++
-						dirtyCount++
-					}
-				}
-
-			case 0x55415631: // "UAV1" -> RWByteAddressBuffer RAW UAV
-				if h.BindlessHashes[slot] == hash {
-					continue
-				}
-				if writeRawUAV(slot) {
+				h.BindlessHashes[slot] = hash
+			} else if dim == 3 { // Texture2D SRV
+				if writeTex2DSRV(slot, va) {
 					h.BindlessHashes[slot] = hash
-					mirroredUAV++
+					mirroredTex++
 					dirtyCount++
 				}
+			}
 
-			default:
-				// Décodage matériel des descripteurs RDNA2 copiés par memcpy CPU brut :
-				// - T# (Image Resource Descriptor, 8 dwords) : WORD3[31:28] >= 8
-				// - V# (Buffer Resource Descriptor, 4 dwords) : WORD3[31:30] == 0 && w2 > 0
-				typeHi4 := w[3] >> 28
-				if typeHi4 >= 8 && (w[0]|w[1]) != 0 {
-					if h.BindlessHashes[slot] == hash {
-						continue
-					}
-					va := (uint64(w[0]) | (uint64(w[1]&0xFF) << 32)) << 8
-					if writeTex2DSRV(slot, va) {
-						h.BindlessHashes[slot] = hash
-						mirroredTex++
-						dirtyCount++
-					}
-				} else if (w[3]>>30) == 0 && (w[0]|w[1]) != 0 && w[2] > 0 {
-					va := uint64(w[0]) | (uint64(w[1]&0xFFFF) << 32)
-					stride := (w[1] >> 16) & 0x3FFF
+		case 0x55415631: // "UAV1" -> RWByteAddressBuffer RAW UAV
+			if writeRawUAV(slot) {
+				h.BindlessHashes[slot] = hash
+				mirroredUAV++
+				dirtyCount++
+			}
+
+		default:
+			// Décodage matériel des descripteurs RDNA2 copiés par memcpy CPU brut :
+			// - T# (Image Resource Descriptor, 8 dwords) : WORD3[31:28] >= 8
+			// - V# (Buffer Resource Descriptor, 4 dwords) : WORD3[31:30] == 0, DATA_FORMAT != 0, VA >= 256 MiB
+			typeHi4 := w[3] >> 28
+			if typeHi4 >= 8 && (w[0]|w[1]) != 0 {
+				va := (uint64(w[0]) | (uint64(w[1]&0xFF) << 32)) << 8
+				if writeTex2DSRV(slot, va) {
+					h.BindlessHashes[slot] = hash
+					mirroredTex++
+					dirtyCount++
+				}
+			} else if (w[3]>>30) == 0 && ((w[3]>>12)&0x7F) != 0 && (w[0]|w[1]) != 0 && w[2] > 0 {
+				va := uint64(w[0]) | (uint64(w[1]&0xFFFF) << 32)
+				stride := (w[1] >> 16) & 0x3FFF
+				if va >= 0x10000000 && va < 0x800000000000 && stride <= 4096 {
 					sz := w[2]
 					if stride > 0 {
-						if uint64(sz)*uint64(stride) > 262144 {
-							sz = 262144
+						if uint64(sz)*uint64(stride) > 65536 {
+							sz = 65536
 						} else {
 							sz *= stride
 						}
 					}
 					if writeRawBufferSRV(slot, va, sz) {
-						h.BindlessHashes[slot] = hash
 						mirroredBuf++
 						dirtyCount++
 					}
 				}
+				h.BindlessHashes[slot] = hash
+			} else {
+				h.BindlessHashes[slot] = hash
 			}
 		}
 	}

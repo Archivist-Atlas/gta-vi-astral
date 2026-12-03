@@ -135,12 +135,14 @@ type HostD3D12 struct {
 	NullSRVGPU        uintptr
 	SRVStride         uintptr
 	SamplerHeap       uintptr
-	BindlessBuf       uintptr
-	BindlessBufPtr    uintptr
-	BindlessBufGPU    uint64
-	bindlessUploadOff uint64
-	BindlessHashes    []uint64
-	bindlessLogged    bool
+	BindlessBuf        uintptr
+	BindlessBufPtr     uintptr
+	BindlessBufGPU     uint64
+	bindlessUploadOff  uint64
+	bindlessValidBase  uintptr
+	bindlessValidBytes uint64
+	BindlessHashes     []uint64
+	bindlessLogged     bool
 	NextSRVSlot       uint32
 	NextRTVSlot     uint32
 	TexCache        map[uint64]*hostTexEntry

@@ -657,7 +657,16 @@ func newD3D12XDevice() uintptr {
 		bBase := st.activeBindlessHeapBase
 		bCount := st.activeBindlessHeapCount
 		st.mu.Unlock()
-		if bBase != 0 && bCount > 0 {
+		// Ne synchroniser le miroir Bindless que si la trame exécute un shader 3D ou Compute DXIL actif
+		// (0 overhead sur la vidéo d'intro 4K Bink2, les menus et les artworks).
+		hasActiveCompute := false
+		for _, dp := range dispatches {
+			if dp.HostPSO != 0 {
+				hasActiveCompute = true
+				break
+			}
+		}
+		if bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
 			gpu.SyncHostBindlessHeap(bBase, bCount, isGuestReadable)
 		}
 		gpu.PresentHostFrame(0, clr, presentVA, nil, 0, 0, 0, dispatches, draws...)
