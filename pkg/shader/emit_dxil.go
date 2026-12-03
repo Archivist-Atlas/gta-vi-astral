@@ -659,6 +659,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					ok = true
 				case 0x0F: // s_addk_i32
 					sReg[sdst] = m.Bin(b, dxil.BinAdd, sReg[sdst], m.I32(uint32(simm)))
+					scc = m.Cmp(b, dxil.PredNE, sReg[sdst], zeroI32)
 					ok = true
 				case 0x10: // s_mulk_i32
 					sReg[sdst] = m.Bin(b, dxil.BinMul, sReg[sdst], m.I32(uint32(simm)))
@@ -717,6 +718,20 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					execStaticTrue = false
 				} else if sdst < 106 {
 					sReg[sdst] = res
+				}
+				// Met à jour SCC fidèlement sur les opérations arithmétiques/bit à bit RDNA2
+				// (essentiel pour les compteurs de boucles s_sub_i32 / s_and_b64 + s_cbranch_scc0/1)
+				switch op {
+				case 0x00: // s_add_u32 : SCC = carry (res < aI)
+					scc = m.Cmp(b, dxil.PredULTI, res, aI)
+				case 0x01: // s_sub_u32 : SCC = borrow (bI > aI)
+					scc = m.Cmp(b, dxil.PredUGTI, bI, aI)
+				case 0x02, 0x03, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21:
+					scc = m.Cmp(b, dxil.PredNE, res, zeroI32)
+				case 0x06, 0x07: // s_min_i32 / u32
+					scc = m.Cmp(b, dxil.PredEQ, res, aI)
+				case 0x08, 0x09: // s_max_i32 / u32
+					scc = m.Cmp(b, dxil.PredEQ, res, aI)
 				}
 			}
 
@@ -1141,11 +1156,14 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		}
 
 		// Snapshot de l'état initial (entrée du shader, qui domine tous les blocs)
+		loopIter := zeroI32
+		const maxLoopBackEdges uint32 = 512
 		snapState := func() dxilRegState {
 			var st dxilRegState
 			copy(st.s[:], sReg)
 			copy(st.v[:], vReg)
 			st.scc, st.vcc, st.exec = scc, vcc, execMask
+			st.loopIter = loopIter
 			st.expPos = expPos
 			st.expParam = expParam
 			st.expMRT = expMRT
@@ -1155,6 +1173,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			copy(sReg, st.s[:])
 			copy(vReg, st.v[:])
 			scc, vcc, execMask = st.scc, st.vcc, st.exec
+			loopIter = st.loopIter
 			expPos = st.expPos
 			expParam = st.expParam
 			expMRT = st.expMRT
@@ -1227,6 +1246,13 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			if cb.termOp != 0 {
 				lowered++
 			}
+			// Garde anti-TDR GPU sur toute arête arrière (boucle) : garantit une terminaison bornée (< 512 itérations)
+			isBackTarget := cb.targetBlk >= 0 && cb.targetBlk <= i
+			var canLoop dxil.V
+			if isBackTarget && dirty.hasBackEdge {
+				loopIter = m.Bin(b, dxil.BinAdd, loopIter, oneI32)
+				canLoop = m.Cmp(b, dxil.PredULTI, loopIter, m.I32(maxLoopBackEdges))
+			}
 			exitStates[i] = snapState()
 
 			// Termine le bloc DXIL selon son terminateur RDNA2
@@ -1236,52 +1262,48 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				}
 				return cfgBlocks[blkIdx].dxBlock
 			}
+			emitCondBranch := func(cond dxil.V, trueBlk, falseBlk int) {
+				t, f := resolveDX(trueBlk), resolveDX(falseBlk)
+				c := cond
+				if isBackTarget && dirty.hasBackEdge {
+					if trueBlk == cb.targetBlk {
+						c = m.Bin(b, dxil.BinAnd, c, canLoop)
+					} else if falseBlk == cb.targetBlk {
+						c = m.Bin(b, dxil.BinOr, c, m.Bin(b, dxil.BinXor, canLoop, trueB))
+					}
+				}
+				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: c, True: t, False: f})
+				if t == exitBlock || f == exitBlock {
+					exitPreds = append(exitPreds, i)
+				}
+			}
 			switch cb.termOp {
 			case 0x01: // s_endpgm
 				m.Terminate(b, dxil.Term{Kind: dxil.TermBr, True: exitBlock})
 				exitPreds = append(exitPreds, i)
 			case 0x02: // s_branch
 				t := resolveDX(cb.targetBlk)
-				m.Terminate(b, dxil.Term{Kind: dxil.TermBr, True: t})
-				if t == exitBlock {
+				if isBackTarget && dirty.hasBackEdge && t != exitBlock {
+					m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: canLoop, True: t, False: exitBlock})
 					exitPreds = append(exitPreds, i)
+				} else {
+					m.Terminate(b, dxil.Term{Kind: dxil.TermBr, True: t})
+					if t == exitBlock {
+						exitPreds = append(exitPreds, i)
+					}
 				}
 			case 0x04: // s_cbranch_scc0 (saute si scc == 0)
-				t, f := resolveDX(cb.fallBlk), resolveDX(cb.targetBlk)
-				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: scc, True: t, False: f})
-				if t == exitBlock || f == exitBlock {
-					exitPreds = append(exitPreds, i)
-				}
+				emitCondBranch(scc, cb.fallBlk, cb.targetBlk)
 			case 0x05: // s_cbranch_scc1 (saute si scc == 1)
-				t, f := resolveDX(cb.targetBlk), resolveDX(cb.fallBlk)
-				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: scc, True: t, False: f})
-				if t == exitBlock || f == exitBlock {
-					exitPreds = append(exitPreds, i)
-				}
+				emitCondBranch(scc, cb.targetBlk, cb.fallBlk)
 			case 0x06: // s_cbranch_vccz (saute si vcc == 0)
-				t, f := resolveDX(cb.fallBlk), resolveDX(cb.targetBlk)
-				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: vcc, True: t, False: f})
-				if t == exitBlock || f == exitBlock {
-					exitPreds = append(exitPreds, i)
-				}
+				emitCondBranch(vcc, cb.fallBlk, cb.targetBlk)
 			case 0x07: // s_cbranch_vccnz (saute si vcc == 1)
-				t, f := resolveDX(cb.targetBlk), resolveDX(cb.fallBlk)
-				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: vcc, True: t, False: f})
-				if t == exitBlock || f == exitBlock {
-					exitPreds = append(exitPreds, i)
-				}
+				emitCondBranch(vcc, cb.targetBlk, cb.fallBlk)
 			case 0x08: // s_cbranch_execz (saute si exec == 0)
-				t, f := resolveDX(cb.fallBlk), resolveDX(cb.targetBlk)
-				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: execMask, True: t, False: f})
-				if t == exitBlock || f == exitBlock {
-					exitPreds = append(exitPreds, i)
-				}
+				emitCondBranch(execMask, cb.fallBlk, cb.targetBlk)
 			case 0x09: // s_cbranch_execnz (saute si exec == 1)
-				t, f := resolveDX(cb.targetBlk), resolveDX(cb.fallBlk)
-				m.Terminate(b, dxil.Term{Kind: dxil.TermCondBr, Cond: execMask, True: t, False: f})
-				if t == exitBlock || f == exitBlock {
-					exitPreds = append(exitPreds, i)
-				}
+				emitCondBranch(execMask, cb.targetBlk, cb.fallBlk)
 			default: // chute vers bloc suivant ou sortie
 				t := resolveDX(cb.fallBlk)
 				m.Terminate(b, dxil.Term{Kind: dxil.TermBr, True: t})

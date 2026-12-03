@@ -845,15 +845,37 @@ func (h *HostD3D12) initComputePipeline() {
 	if h.Device == 0 || procD3D12SerializeRootSig.Find() != nil {
 		return
 	}
-	// Compute RootSignature : Param 0 = Root CBV (b0), Param 1 = Root UAV (u0)
-	params := [2]d3d12RootParameter{
+	// Compute RootSignature : Param 0 = Root CBV (b0), Param 1 = Root UAV (u0),
+	// Params 2..5 = DescriptorTables SRV (t0..t3) + StaticSampler (s0) + SM 6.6 Bindless.
+	ranges := [4]d3d12DescriptorRange{
+		{RangeType: 0 /* SRV */, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0},
+		{RangeType: 0 /* SRV */, NumDescriptors: 1, BaseShaderRegister: 1, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0},
+		{RangeType: 0 /* SRV */, NumDescriptors: 1, BaseShaderRegister: 2, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0},
+		{RangeType: 0 /* SRV */, NumDescriptors: 1, BaseShaderRegister: 3, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0},
+	}
+	params := [6]d3d12RootParameter{
 		{ParameterType: 2 /* CBV */, Union0: 0, ShaderVisibility: 0},
 		{ParameterType: 4 /* UAV */, Union0: 0, ShaderVisibility: 0},
+		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&ranges[0]))), ShaderVisibility: 0},
+		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&ranges[1]))), ShaderVisibility: 0},
+		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&ranges[2]))), ShaderVisibility: 0},
+		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&ranges[3]))), ShaderVisibility: 0},
+	}
+	staticSamp := d3d12StaticSamplerDesc{
+		Filter:         0x15, // MIN_MAG_MIP_LINEAR
+		AddressU:       3,    // CLAMP
+		AddressV:       3,
+		AddressW:       3,
+		MaxAnisotropy:  1,
+		ComparisonFunc: 8, // ALWAYS
+		MaxLOD:         3.402823466e+38,
 	}
 	rsDesc := d3d12RootSignatureDesc{
-		NumParameters: 2,
-		Parameters:    uintptr(unsafe.Pointer(&params[0])),
-		Flags:         0x400 | 0x800, // SM 6.6 Bindless ResourceDescriptorHeap + SamplerDescriptorHeap
+		NumParameters:     6,
+		Parameters:        uintptr(unsafe.Pointer(&params[0])),
+		NumStaticSamplers: 1,
+		StaticSamplers:    uintptr(unsafe.Pointer(&staticSamp)),
+		Flags:             0x400 | 0x800, // SM 6.6 Bindless ResourceDescriptorHeap + SamplerDescriptorHeap
 	}
 	var rsBlob, errBlob uintptr
 	hr, _, _ := procD3D12SerializeRootSig.Call(uintptr(unsafe.Pointer(&rsDesc)), 1, uintptr(unsafe.Pointer(&rsBlob)), uintptr(unsafe.Pointer(&errBlob)))

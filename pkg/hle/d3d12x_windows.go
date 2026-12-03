@@ -639,7 +639,7 @@ func newD3D12XDevice() uintptr {
 			fmt.Fprintf(&sb, "=== 3D SCENE FRAME %d: %d draws, %d dispatches, presentVA=0x%X ===\n", n, len(draws), len(dispatches), presentVA)
 			fmt.Fprintf(&sb, "SLOTS:%s\n", slotsSummary)
 			for i, d := range draws {
-				if i >= 64 {
+				if i >= 128 {
 					break
 				}
 				var texStr string

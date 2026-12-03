@@ -661,6 +661,12 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				}
 				_ = comCall(h.CmdList, 29, h.ComputeRootSig)            // SetComputeRootSignature
 				_ = comCall(h.CmdList, 41, 1, uintptr(h.ComputeUAVGPU)) // SetComputeRootUnorderedAccessView(param=1, u0)
+				if h.NullSRVGPU != 0 {
+					_ = comCall(h.CmdList, 31, 2, h.NullSRVGPU) // SetComputeRootDescriptorTable(t0)
+					_ = comCall(h.CmdList, 31, 3, h.NullSRVGPU) // SetComputeRootDescriptorTable(t1)
+					_ = comCall(h.CmdList, 31, 4, h.NullSRVGPU) // SetComputeRootDescriptorTable(t2)
+					_ = comCall(h.CmdList, 31, 5, h.NullSRVGPU) // SetComputeRootDescriptorTable(t3)
+				}
 				for idxCS, cs := range dispatches {
 					if cs.HostPSO == 0 || cs.X == 0 || cs.Y == 0 || cs.Z == 0 {
 						continue
@@ -801,6 +807,10 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						continue
 					}
 					if d.VertexCount == 0 || d.InstanceCount == 0 {
+						continue
+					}
+					// Ignorer les passes depth-only (0 RTV liés et TargetVA==0) pour ne jamais écraser le backbuffer
+					if useOffscreenRT && d.NumTargets == 0 && d.TargetVA == 0 {
 						continue
 					}
 					pso := d.HostPSO

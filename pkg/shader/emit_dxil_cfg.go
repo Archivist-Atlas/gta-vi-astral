@@ -18,14 +18,15 @@ type dxilCFGBlock struct {
 }
 
 type dxilDirtyRegs struct {
-	s        [106]bool
-	v        [256]bool
-	scc      bool
-	vcc      bool
-	exec     bool
-	expPos   bool
-	expParam [8]bool
-	expMRT   [4]bool
+	s           [106]bool
+	v           [256]bool
+	scc         bool
+	vcc         bool
+	exec        bool
+	hasBackEdge bool
+	expPos      bool
+	expParam    [8]bool
+	expMRT      [4]bool
 }
 
 type dxilRegState struct {
@@ -34,24 +35,27 @@ type dxilRegState struct {
 	scc      dxil.V
 	vcc      dxil.V
 	exec     dxil.V
+	loopIter dxil.V
 	expPos   [4]dxil.V
 	expParam [8][4]dxil.V
 	expMRT   [4][4]dxil.V
 }
 
 type dxilBlockPhis struct {
-	s        map[int]dxil.V
-	v        map[int]dxil.V
-	hasSCC   bool
-	scc      dxil.V
-	hasVCC   bool
-	vcc      dxil.V
-	hasExec  bool
-	exec     dxil.V
-	hasPos   bool
-	expPos   [4]dxil.V
-	expParam map[int][4]dxil.V
-	expMRT   map[int][4]dxil.V
+	s           map[int]dxil.V
+	v           map[int]dxil.V
+	hasSCC      bool
+	scc         dxil.V
+	hasVCC      bool
+	vcc         dxil.V
+	hasExec     bool
+	exec        dxil.V
+	hasLoopIter bool
+	loopIter    dxil.V
+	hasPos      bool
+	expPos      [4]dxil.V
+	expParam    map[int][4]dxil.V
+	expMRT      map[int][4]dxil.V
 }
 
 func isBranchSOPP(op uint32) bool {
@@ -224,9 +228,12 @@ func analyzeDirtyRegs(insts []GFX10Inst, blocks []dxilCFGBlock) dxilDirtyRegs {
 			d.v[r] = true
 		}
 	}
-	for _, cb := range blocks {
+	for bi, cb := range blocks {
 		if !cb.reachable {
 			continue
+		}
+		if cb.targetBlk >= 0 && cb.targetBlk <= bi {
+			d.hasBackEdge = true
 		}
 		for i := cb.start; i < cb.end; i++ {
 			ins := insts[i]
@@ -340,6 +347,10 @@ func allocBlockPhis(m *dxil.Module, i32T, i1T, f32T dxil.Ty, blk int, dirty dxil
 		bp.hasExec = true
 		bp.exec = m.Phi(blk, i1T)
 	}
+	if dirty.hasBackEdge {
+		bp.hasLoopIter = true
+		bp.loopIter = m.Phi(blk, i32T)
+	}
 	if dirty.expPos {
 		bp.hasPos = true
 		for c := 0; c < 4; c++ {
@@ -416,6 +427,9 @@ func overlayPhis(base dxilRegState, bp *dxilBlockPhis) dxilRegState {
 	if bp.hasExec {
 		st.exec = bp.exec
 	}
+	if bp.hasLoopIter {
+		st.loopIter = bp.loopIter
+	}
 	if bp.hasPos {
 		st.expPos = bp.expPos
 	}
@@ -459,6 +473,12 @@ func wireBlockPhis(m *dxil.Module, bp *dxilBlockPhis, predBlocks []int, predStat
 			inc[k] = dxil.PhiIncoming{Val: predStates[k].exec, Block: pb}
 		}
 		m.SetPhi(bp.exec, inc)
+	}
+	if bp.hasLoopIter {
+		for k, pb := range predBlocks {
+			inc[k] = dxil.PhiIncoming{Val: predStates[k].loopIter, Block: pb}
+		}
+		m.SetPhi(bp.loopIter, inc)
 	}
 	wireExportPhis(m, bp, predBlocks, predStates)
 }
