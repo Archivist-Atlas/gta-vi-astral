@@ -663,15 +663,17 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		if qs == nil {
 			return
 		}
-		// Submit() est strictement asynchrone sur Xbox Series : ne jamais exécuter runBatch
-		// en synchrone sur le thread appelant (sinon PresentX gèle pendant tout le streaming monde).
 		qs.mu.Lock()
-		if len(qs.unsubmitted) > 0 && !qs.closed {
-			qs.submitted = append(qs.submitted, qs.unsubmitted)
-			qs.unsubmitted = nil
-			qs.cond.Signal()
-		}
+		batch := qs.unsubmitted
+		qs.unsubmitted = nil
 		qs.mu.Unlock()
+		if len(batch) > 0 {
+			t0 := time.Now()
+			runBatch(batch)
+			if dt := time.Since(t0); dt > 500*time.Millisecond {
+				slog.Warn("IDStorageQueueX!Submit lot lent", "cmds", len(batch), "ms", dt.Milliseconds())
+			}
+		}
 	}
 	enqueueCmd := func(q uintptr, cmd dsPendingCmd) {
 		qs := getQueue(q)
@@ -684,27 +686,6 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		qs.mu.Lock()
 		if !qs.closed {
 			qs.unsubmitted = append(qs.unsubmitted, cmd)
-			// Auto-submit matériel Xbox Series à capacity/2 (hors PAGE_DESTINATION dont la liste
-			// peut encore être remplie par le titre avant Submit(), sauf si la file atteint capacity-1).
-			halfCap := qs.capacity / 2
-			if halfCap < 1 {
-				halfCap = 1
-			}
-			hasPageDst := false
-			for _, c := range qs.unsubmitted {
-				if c.kind == dsCmdRead && (c.opts&(1<<21)) != 0 {
-					hasPageDst = true
-					break
-				}
-			}
-			if (!hasPageDst && len(qs.unsubmitted) >= halfCap) || len(qs.unsubmitted) >= qs.capacity-1 {
-				qs.submitted = append(qs.submitted, qs.unsubmitted)
-				qs.unsubmitted = nil
-				qs.cond.Signal()
-				if n := ds.autoSubmits.Add(1); n == 1 || n%16 == 0 {
-					slog.Info("IDStorageQueueX!auto-submit actif", "count", n, "capacity", qs.capacity, "hasPageDst", hasPageDst)
-				}
-			}
 		} else if cmd.srcFile != nil {
 			cmd.srcFile.release()
 		}
@@ -730,13 +711,7 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 				return 0
 			}
 			var srcFile *dsFileHandle
-			var memSnap []byte
-			if opts&(1<<22) != 0 {
-				if srcSize > 0 && srcSize <= (64<<20) && isGuestReadable(srcPtr, uint64(srcSize)) {
-					memSnap = make([]byte, srcSize)
-					copy(memSnap, unsafe.Slice((*byte)(osPtr(srcPtr)), srcSize))
-				}
-			} else {
+			if opts&(1<<22) == 0 {
 				ds.mu.Lock()
 				fh := ds.files[srcPtr]
 				ds.mu.Unlock()
@@ -746,7 +721,7 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 			}
 			enqueueCmd(this, dsPendingCmd{
 				kind: dsCmdRead, opts: opts, dstPtr: dstPtr, pageOff: pageOff, dstSize: dstSize,
-				srcPtr: srcPtr, srcFile: srcFile, memSrcSnap: memSnap, srcOff: srcOff, srcSize: srcSize, intermediateSize: interSize,
+				srcPtr: srcPtr, srcFile: srcFile, srcOff: srcOff, srcSize: srcSize, intermediateSize: interSize,
 			})
 			return 0
 		}),
