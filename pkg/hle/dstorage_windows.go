@@ -509,6 +509,8 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 						"file", fileName(), "opts", fmt.Sprintf("0x%x", opts), "err", err, "srcSize", srcSize, "dstSize", dstSize,
 						"interSize", interSize, "srcOff", srcOff, "head", headHex(raw))
 				}
+				clear(dst)
+				written = int(dstSize)
 			}
 		} else {
 			written = copy(dst, raw)

@@ -452,7 +452,63 @@ func newD3D12XDevice() uintptr {
 	})
 	var presents atomic.Uint64
 	var lastPresentNs, lastExecNs atomic.Int64
-	var inPresent, inExec, inCreatePSO, inSetPSO, inIndirect atomic.Bool
+	var inPresent, inExec, inCreatePSO, inSetPSO, inIndirect, inWaitFrame atomic.Bool
+	var renderThreadHandle atomic.Uintptr
+	var waitFrameCount atomic.Uint64
+	k32GetCurrThread := k32.NewProc("GetCurrentThread")
+	k32DupHandle := k32.NewProc("DuplicateHandle")
+	k32SuspendThread := k32.NewProc("SuspendThread")
+	k32ResumeThread := k32.NewProc("ResumeThread")
+	k32GetThreadCtx := k32.NewProc("GetThreadContext")
+	sampleRenderThread := func() (string, string) {
+		h := renderThreadHandle.Load()
+		if h == 0 {
+			return "no-handle", ""
+		}
+		prev, _, _ := k32SuspendThread.Call(h)
+		if int32(prev) == -1 {
+			return "suspend-err", ""
+		}
+		// CONTEXT x64 (1232 octets alignés sur 16 octets), ContextFlags @ +0x30 = CONTEXT_AMD64|CONTEXT_CONTROL (0x100001)
+		var raw [1264]byte
+		basePtr := (uintptr(unsafe.Pointer(&raw[0])) + 15) &^ 15
+		*(*uint32)(osPtr(basePtr + 0x30)) = 0x00100001
+		ok, _, _ := k32GetThreadCtx.Call(h, basePtr)
+		var rip, rsp uint64
+		var stackSnap [32]uint64
+		haveStack := false
+		if ok != 0 {
+			rsp = *(*uint64)(osPtr(basePtr + 0x98))
+			rip = *(*uint64)(osPtr(basePtr + 0xF8))
+			if rsp >= 0x10000 && rsp < 0x800000000000 && isGuestReadable(uintptr(rsp), 256) {
+				copy(stackSnap[:], unsafe.Slice((*uint64)(osPtr(uintptr(rsp))), 32))
+				haveStack = true
+			}
+		}
+		_, _, _ = k32ResumeThread.Call(h)
+		if ok == 0 {
+			return "ctx-err", ""
+		}
+		imgBase := uint64(mainImageBase.Load())
+		fmtAddr := func(a uint64) string {
+			if imgBase != 0 && a >= imgBase && a < imgBase+0x12000000 {
+				return fmt.Sprintf("game+0x%X", a-imgBase)
+			}
+			return fmt.Sprintf("0x%X", a)
+		}
+		var frames []string
+		if haveStack && imgBase != 0 {
+			for _, v := range stackSnap {
+				if v >= imgBase && v < imgBase+0x12000000 {
+					frames = append(frames, fmt.Sprintf("game+0x%X", v-imgBase))
+					if len(frames) >= 8 {
+						break
+					}
+				}
+			}
+		}
+		return fmtAddr(rip), strings.Join(frames, ",")
+	}
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
@@ -474,6 +530,7 @@ func newD3D12XDevice() uintptr {
 					fwCount += len(ws)
 				}
 				st.mu.Unlock()
+				ripStr, stackStr := sampleRenderThread()
 				slog.Warn("D3D12X RENDER STALL (>8s sans PresentX)",
 					"frame", presents.Load(),
 					"presentAgoMs", agoMs,
@@ -483,9 +540,13 @@ func newD3D12XDevice() uintptr {
 					"inCreatePSO", inCreatePSO.Load(),
 					"inSetPSO", inSetPSO.Load(),
 					"inIndirect", inIndirect.Load(),
+					"inWaitFrame", inWaitFrame.Load(),
+					"waitFrames", waitFrameCount.Load(),
 					"execLists", st.execListsCount.Load(),
 					"draws", st.drawCalls.Load(),
 					"fenceWaiters", fwCount,
+					"renderRIP", ripStr,
+					"renderStack", stackStr,
 				)
 			}
 		}
@@ -544,6 +605,14 @@ func newD3D12XDevice() uintptr {
 	cbQueuePresentX := syscall.NewCallback(func(this, numPlanes, planes, params uintptr) uintptr {
 		inPresent.Store(true)
 		defer inPresent.Store(false)
+		if renderThreadHandle.Load() == 0 {
+			hProc, _, _ := k32GetCurrProc.Call()
+			hThr, _, _ := k32GetCurrThread.Call()
+			var dup uintptr
+			if ok, _, _ := k32DupHandle.Call(hProc, hThr, hProc, uintptr(unsafe.Pointer(&dup)), 0, 0, 2 /* DUPLICATE_SAME_ACCESS */); ok != 0 && dup != 0 {
+				renderThreadHandle.CompareAndSwap(0, dup)
+			}
+		}
 		syncCompileNs.Store(0)
 		lastPresentNs.Store(time.Now().UnixNano())
 		n := presents.Add(1)
@@ -1298,10 +1367,10 @@ func newD3D12XDevice() uintptr {
 					"hostPSO", fmt.Sprintf("0x%X", hPSO),
 					"cs", fmt.Sprintf("%d/%d ins (%dB)", csDX.LoweredInsts, csDX.TotalInsts, len(csDX.Bytecode)))
 			}
-			// Budget synchrone strict (15 ms/frame, jamais pendant la vidéo d'intro < 5000 draws) :
-			// élimine l'accroc à la 3e seconde de la vidéo d'intro et empêche tout gel de 40s en 3D.
-			const syncBudgetNs = int64(15 * time.Millisecond)
-			if st.drawCalls.Load() > 5000 && len(csData) <= 4096 && syncCompileNs.Load() < syncBudgetNs {
+			// Budget synchrone en 3D (250 ms/frame pour PSO <= 8 Ko, 0 ms pendant la vidéo d'intro < 5000 draws) :
+			// zéro accroc en intro et compilation immédiate des dispatches critiques dès la frame 1 3D.
+			const syncBudgetNs = int64(250 * time.Millisecond)
+			if st.drawCalls.Load() > 5000 && len(csData) <= 8192 && syncCompileNs.Load() < syncBudgetNs {
 				t0 := time.Now()
 				compileCS()
 				syncCompileNs.Add(time.Since(t0).Nanoseconds())
@@ -1499,12 +1568,12 @@ func newD3D12XDevice() uintptr {
 				slog.Info("GPU_TRACE PSO missing ops", "guestPSO", fmt.Sprintf("0x%X", psoObj), "vsMissing", vsOut.MissingOps, "psMissing", psOut.MissingOps)
 			}
 		}
-		// Après l'UI initiale (> 5 000 draws), seuls les petits shaders 3D (<= 8 Ko DXBC)
-		// utilisent le budget synchrone (15 ms/frame) ; tous les méga-shaders (2000-7000 ins)
-		// compilent en parallèle sur le pool multi-cœur sans jamais geler PresentX ni réafficher le chargement.
-		const syncBudgetNs = int64(15 * time.Millisecond)
+		// Après l'UI initiale (> 5 000 draws), les shaders 3D compacts (<= 12 Ko DXBC, ~2-5 ms en DXIL pur Go)
+		// disposent d'un budget synchrone de 250 ms/frame pour rendre toutes les passes 3D & post-process dès la frame 1.
+		// Les méga-shaders (> 12 Ko) compilent en parallèle sur le pool multi-cœur.
+		const syncBudgetNs = int64(250 * time.Millisecond)
 		if st.drawCalls.Load() > 5000 {
-			if len(vsData)+len(psData) <= 8192 && syncCompileNs.Load() < syncBudgetNs {
+			if len(vsData)+len(psData) <= 12288 && syncCompileNs.Load() < syncBudgetNs {
 				t0 := time.Now()
 				runGraphicsCompile(true, true)
 				syncCompileNs.Add(time.Since(t0).Nanoseconds())
@@ -3027,6 +3096,9 @@ func newD3D12XDevice() uintptr {
 		return hresultOK
 	})
 	cbWaitFrameEvent := syscall.NewCallback(func(this, eventType, timeout, reserved, flags, outToken uintptr) uintptr {
+		inWaitFrame.Store(true)
+		defer inWaitFrame.Store(false)
+		waitFrameCount.Add(1)
 		now := time.Now()
 		framePacerMu.Lock()
 		period := framePeriod

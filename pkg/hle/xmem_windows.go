@@ -43,10 +43,11 @@ type physView struct {
 }
 
 type physAllocator struct {
-	mu       sync.Mutex
-	nextPage uintptr
-	pages    map[uintptr]physSlice
-	views    map[uintptr]physView
+	mu                sync.Mutex
+	nextPage          uintptr
+	pages             map[uintptr]physSlice
+	views             map[uintptr]physView
+	unknownWriteWarns int
 }
 
 func newPhysAllocator() *physAllocator {
@@ -306,9 +307,11 @@ func (p *physAllocator) writePhysical(pages []uintptr, offset int, data []byte) 
 		}
 		s, ok := p.pages[id]
 		if !ok {
-			p.mu.Unlock()
-			slog.Warn("XMem writePhysical: page physique inconnue", "idx", i, "page", id, "totalPages", len(pages))
-			return false
+			if p.unknownWriteWarns < 8 {
+				p.unknownWriteWarns++
+				slog.Warn("XMem writePhysical: page physique inconnue ignorée", "idx", i, "page", id, "totalPages", len(pages))
+			}
+			continue
 		}
 		slices[i] = s
 		valid[i] = true
