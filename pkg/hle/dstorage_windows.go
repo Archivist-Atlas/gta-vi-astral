@@ -293,7 +293,12 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 			}
 		}
 		if len(raw) == 0 {
-			slog.Warn("IDStorageQueueX!EnqueueRequest raw vide", "opts", fmt.Sprintf("0x%x", opts), "srcSize", srcSize, "dstSize", dstSize)
+			fn := ""
+			if r.srcFile != nil {
+				fn = r.srcFile.name
+			}
+			slog.Warn("IDStorageQueueX!EnqueueRequest raw vide",
+				"file", fn, "opts", fmt.Sprintf("0x%x", opts), "srcOff", srcOff, "srcSize", srcSize, "dstSize", dstSize, "fhNil", r.srcFile == nil)
 			return 0x80070026 // ERROR_HANDLE_EOF
 		}
 		bcFmt := (opts & optBCPack) >> 1

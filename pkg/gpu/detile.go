@@ -1,5 +1,7 @@
 package gpu
 
+import "github.com/Archivist-Atlas/gta-vi-astral/pkg/formats"
+
 // DXGIFormatMetrics retourne (octets par élément/bloc, taille de bloc en texels, format D3D12 hôte sûr)
 // pour les formats textures Xbox Series / PC courants.
 func DXGIFormatMetrics(dxgiFmt uint32) (bpe uint32, block uint32, hostFmt uint32) {
@@ -162,65 +164,28 @@ func Mip0OffsetRDNA2(width, height, mipLevels, bpe, block, swizzle uint32) uint6
 	if width == 0 || height == 0 || mipLevels <= 1 || bpe == 0 || block == 0 {
 		return 0
 	}
-	kind, blockLog2, tiled := rdna2SwizzleInfo(swizzle)
-	if !tiled {
+	swz := formats.Swizzle(swizzle & 0xFF)
+	if swz == formats.SwizzleLinear {
 		return 0
 	}
-	var bpeLog2 uint32
-	for (uint32(1) << bpeLog2) < bpe && bpeLog2 < 4 {
-		bpeLog2++
+	l, err := formats.NewRDNA2Layout(formats.TextureDesc{
+		Dimension:    formats.Tex2D,
+		Width:        width,
+		Height:       height,
+		Depth:        1,
+		Mips:         mipLevels,
+		ElementBytes: bpe,
+		Block:        block,
+		Samples:      1,
+		Swizzle:      swz,
+	})
+	if err != nil || len(l.Mips) == 0 {
+		return 0
 	}
-	_, _, tileW, tileH := buildAxisLUT(kind, bpeLog2, blockLog2)
-	blockBytes := uint64(1) << blockLog2
-	tailMaxW := tileW >> 1
-	if tailMaxW < 1 {
-		tailMaxW = 1
+	if l.Mips[0].Tail != nil {
+		return uint64(l.Mips[0].Tail.Offset)
 	}
-	tailMaxH := tileH
-	var maxInTail uint32
-	switch {
-	case blockLog2 == 8:
-		maxInTail = 0
-	case blockLog2 >= 9 && blockLog2 <= 11:
-		maxInTail = 1 + (1 << (blockLog2 - 9))
-	default:
-		maxInTail = blockLog2 - 4
-	}
-	paddedDim := func(dim, mip uint32) uint32 {
-		v := dim >> mip
-		if v < 1 {
-			v = 1
-		}
-		blocks := (v + block - 1) / block
-		// Arrondit à la puissance de 2 supérieure (padded_dim GFX10)
-		p := uint32(1)
-		for p < blocks {
-			p <<= 1
-		}
-		return p
-	}
-	firstTailMip := mipLevels
-	sizes := make([]uint64, 0, mipLevels)
-	for i := uint32(0); i < mipLevels; i++ {
-		w := paddedDim(width, i)
-		h := paddedDim(height, i)
-		if w <= tailMaxW && h <= tailMaxH && mipLevels-i <= maxInTail {
-			firstTailMip = i
-			break
-		}
-		pitch := ((w + tileW - 1) / tileW) * tileW
-		rows := ((h + tileH - 1) / tileH) * tileH
-		sizes = append(sizes, uint64(pitch)*uint64(rows)*uint64(bpe))
-	}
-	var off uint64
-	if firstTailMip < mipLevels {
-		off = blockBytes
-	}
-	// Somme des mips 1..(firstTailMip-1) stockés avant le mip 0
-	for i := int(firstTailMip) - 1; i >= 1; i-- {
-		off += sizes[i]
-	}
-	return off
+	return l.Mips[0].Offset
 }
 
 // TiledSizeBytes retourne la taille minimale en octets de la surface en mémoire invité
