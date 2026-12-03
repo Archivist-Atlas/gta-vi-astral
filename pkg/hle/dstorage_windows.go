@@ -4,6 +4,7 @@ package hle
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/zlib"
 	"encoding/hex"
 	"fmt"
@@ -446,11 +447,20 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 				written = int(dstSize)
 				ds.bytesRead.Add(uint64(written))
 			} else {
-				resHR = 0x8007000D // ERROR_INVALID_DATA
-				if ds.zlibWarns.Add(1) <= 8 {
-					slog.Warn("IDStorageQueueX!EnqueueRequest zlib err",
-						"file", fileName(), "opts", fmt.Sprintf("0x%x", opts), "err", err, "srcSize", srcSize, "dstSize", dstSize,
-						"interSize", interSize, "srcOff", srcOff, "head", headHex(raw))
+				// Repli RFC 1951 (deflate brut sans en-tête zlib 2 octets)
+				fr := flate.NewReader(bytes.NewReader(raw))
+				fn, ferr := io.ReadFull(fr, dst)
+				_ = fr.Close()
+				if fn > 0 && (ferr == nil || ferr == io.EOF || ferr == io.ErrUnexpectedEOF) {
+					written = fn
+					ds.bytesRead.Add(uint64(written))
+				} else {
+					resHR = 0x8007000D // ERROR_INVALID_DATA
+					if ds.zlibWarns.Add(1) <= 8 {
+						slog.Warn("IDStorageQueueX!EnqueueRequest zlib err",
+							"file", fileName(), "opts", fmt.Sprintf("0x%x", opts), "err", err, "srcSize", srcSize, "dstSize", dstSize,
+							"interSize", interSize, "srcOff", srcOff, "head", headHex(raw))
+					}
 				}
 			}
 		} else {
@@ -460,27 +470,28 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		if isPageDst && written > 0 {
 			nPages := (pageOff + int(dstSize) + int(xmemPageSize) - 1) / int(xmemPageSize)
 			if nPages > 0 && nPages <= 4096 {
-				// Le jeu remplit le tableau de pages physiques APRÈS EnqueueRequest (souvent depuis un autre thread) :
-				// lire le tableau au moment de l'exécution et attendre jusqu'à 100 ms si une entrée vaut encore 0.
+				// Le jeu a déjà peuplé le tableau de pages physiques avant Submit() ; une entrée à 0
+				// indique une page volontairement ignorée (ne jamais dormir 100 ms par requête !).
 				readPages := func() ([]uintptr, bool) {
 					src := unsafe.Slice((*uintptr)(osPtr(dstPtr)), nPages)
 					out := make([]uintptr, nPages)
-					hasZero := false
+					allZero := true
 					for idx := 0; idx < nPages; idx++ {
 						v := atomic.LoadUintptr(&src[idx])
 						out[idx] = v
-						if v == 0 {
-							hasZero = true
+						if v != 0 {
+							allZero = false
 						}
 					}
-					return out, hasZero
+					return out, allZero
 				}
-				pages, hasZero := readPages()
-				if hasZero {
-					deadline := time.Now().Add(100 * time.Millisecond)
-					for hasZero && time.Now().Before(deadline) {
-						time.Sleep(2 * time.Millisecond)
-						pages, hasZero = readPages()
+				pages, allZero := readPages()
+				if allZero {
+					// Micro-attente unique (<= 2 ms) si le tableau entier n'était pas encore publié.
+					deadline := time.Now().Add(2 * time.Millisecond)
+					for allZero && time.Now().Before(deadline) {
+						runtime.Gosched()
+						pages, allZero = readPages()
 					}
 				}
 				if xmemWritePhysical(pages, pageOff, dst[:written]) {
@@ -605,13 +616,15 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		if qs == nil {
 			return
 		}
+		// Submit() est strictement asynchrone sur Xbox Series : ne jamais exécuter runBatch
+		// en synchrone sur le thread appelant (sinon PresentX gèle pendant tout le streaming monde).
 		qs.mu.Lock()
-		batch := qs.unsubmitted
-		qs.unsubmitted = nil
-		qs.mu.Unlock()
-		if len(batch) > 0 {
-			runBatch(batch)
+		if len(qs.unsubmitted) > 0 && !qs.closed {
+			qs.submitted = append(qs.submitted, qs.unsubmitted)
+			qs.unsubmitted = nil
+			qs.cond.Signal()
 		}
+		qs.mu.Unlock()
 	}
 	enqueueCmd := func(q uintptr, cmd dsPendingCmd) {
 		qs := getQueue(q)
