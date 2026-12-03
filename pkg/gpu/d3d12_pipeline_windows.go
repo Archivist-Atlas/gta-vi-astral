@@ -79,6 +79,7 @@ type HostDrawPass struct {
 	IBFormat         uint32 // 57 = R16_UINT, 42 = R32_UINT
 	CBData           []byte
 	PSCBData         []byte
+	UserData         [16]uint32
 	SRVTex           *HostTextureUpload
 	ExtraSRVs        [3]*HostTextureUpload
 }
@@ -521,11 +522,12 @@ type d3d12ComputePSODesc struct {
 
 // HostDispatchPass décrit un appel Dispatch Compute rejoué sur le GPU Windows hôte.
 type HostDispatchPass struct {
-	X       uint32
-	Y       uint32
-	Z       uint32
-	HostPSO uintptr
-	CBData  []byte
+	X        uint32
+	Y        uint32
+	Z        uint32
+	HostPSO  uintptr
+	CBData   []byte
+	UserData [16]uint32
 }
 
 // CompileComputePSO compile un shader HLSL Compute (cs_5_0) en ID3D12PipelineState matériel sur h.Device.

@@ -174,6 +174,15 @@ func isGuestWritable(addr uintptr, sz uint64) bool {
 	return true
 }
 
+type pendingListOp struct {
+	kind  uint8 // 0=Write32, 1=Write64, 2=CopyMem
+	dst   uintptr
+	src   uintptr
+	val   uint64
+	flags uint32
+	size  uint64
+}
+
 type guestHeapInfo struct {
 	baseAddr      uintptr
 	heapType      uint32
@@ -216,11 +225,13 @@ type d3d12xState struct {
 	activeRTVVA       uint64
 	activeExtraRTVVAs [3]uint64
 	activeHasDSV      bool
-	activeRootVA     uintptr
-	activeRootSize   uint32
-	activeCSRootVA   uintptr
-	activeCSRootSize uint32
-	activeCBSlot     uint32
+	activeRootVA      uintptr
+	activeRootSize    uint32
+	activeCSRootVA    uintptr
+	activeCSRootSize  uint32
+	activeGfxUserData [16]uint32
+	activeCSUserData  [16]uint32
+	activeCBSlot      uint32
 	activePSCBSlot   uint32
 	activePSSRVSlots [4]uint32
 	activePSSRVCount int
@@ -234,6 +245,7 @@ type d3d12xState struct {
 	frameDispatches []gpu.HostDispatchPass
 	frameDraws      []gpu.HostDrawPass
 	listDraws       map[uintptr][]gpu.HostDrawPass
+	listOps         map[uintptr][]pendingListOp
 	frameTexCache   map[uint64]*gpu.HostTextureUpload
 	yuvPlanePool    map[uint64][]byte
 	rtvSeenVAs      map[uint64]bool
@@ -263,6 +275,7 @@ func newD3D12XDevice() uintptr {
 		psos:           make(map[uintptr]*guestPSO),
 		dxbcBlobs:      make(map[[16]byte][]byte),
 		listDraws:      make(map[uintptr][]gpu.HostDrawPass),
+		listOps:        make(map[uintptr][]pendingListOp),
 		frameTexCache:  make(map[uint64]*gpu.HostTextureUpload),
 		yuvPlanePool:   make(map[uint64][]byte),
 		rtvSeenVAs:     make(map[uint64]bool),
@@ -484,6 +497,7 @@ func newD3D12XDevice() uintptr {
 		n := uint32(numLists)
 		st.execListsCount.Add(uint64(n))
 		if n > 0 && n <= 256 && listsPtr >= 0x10000 {
+			var execOps []pendingListOp
 			st.mu.Lock()
 			for i := uint32(0); i < n; i++ {
 				cl := *(*uintptr)(osPtr(listsPtr + uintptr(i)*8))
@@ -494,9 +508,35 @@ func newD3D12XDevice() uintptr {
 						}
 						delete(st.listDraws, cl)
 					}
+					if ops := st.listOps[cl]; len(ops) > 0 {
+						execOps = append(execOps, ops...)
+						delete(st.listOps, cl)
+					}
 				}
 			}
 			st.mu.Unlock()
+			// Exécute les écritures BottomOfPipe et CopyBufferRegion dans l'ordre exact de soumission GPU
+			for _, op := range execOps {
+				switch op.kind {
+				case 0: // Write32
+					if op.dst >= 0x10000 && op.dst < 0x800000000000 && isGuestWritable(op.dst, 4) {
+						atomic.StoreUint32((*uint32)(osPtr(op.dst)), uint32(op.val))
+					}
+				case 1: // Write64 / Timestamp
+					if op.dst >= 0x10000 && op.dst < 0x800000000000 && isGuestWritable(op.dst, 8) {
+						v := op.val
+						if op.flags == 1 || op.flags == 2 {
+							v = uint64(time.Now().UnixNano() / 100)
+						}
+						atomic.StoreUint64((*uint64)(osPtr(op.dst)), v)
+					}
+				case 2: // CopyBufferRegion / CopyResource
+					if op.size > 0 && op.size <= (64<<20) && op.dst >= 0x10000 && op.src >= 0x10000 &&
+						isGuestReadable(op.src, op.size) && isGuestWritable(op.dst, op.size) {
+						copy(unsafe.Slice((*byte)(osPtr(op.dst)), op.size), unsafe.Slice((*byte)(osPtr(op.src)), op.size))
+					}
+				}
+			}
 		}
 		return hresultOK
 	})
@@ -902,6 +942,7 @@ func newD3D12XDevice() uintptr {
 				SRVGuestVA:     st.activeSRVVA,
 				VBStride:       st.activeVBStride,
 				IBFormat:       st.activeIBFormat,
+				UserData:       st.activeGfxUserData,
 			}
 			var ibElemSize uint32 = 2
 			if st.activeIBFormat == 42 { // DXGI_FORMAT_R32_UINT
@@ -1081,6 +1122,15 @@ func newD3D12XDevice() uintptr {
 		listSlotHits[10].Add(1)
 		st.mu.Lock()
 		delete(st.listDraws, this)
+		delete(st.listOps, this)
+		st.mu.Unlock()
+		return hresultOK
+	})
+	cbListResetX := syscall.NewCallback(func(this, alloc, initPSO uintptr) uintptr {
+		listSlotHits[139].Add(1)
+		st.mu.Lock()
+		delete(st.listDraws, this)
+		delete(st.listOps, this)
 		st.mu.Unlock()
 		return hresultOK
 	})
@@ -1119,8 +1169,9 @@ func newD3D12XDevice() uintptr {
 			dp := gpu.HostDispatchPass{
 				X:       uint32(x),
 				Y:       uint32(y),
-				Z:       uint32(z),
-				HostPSO: st.activeHostCSPSO,
+				Z:        uint32(z),
+				HostPSO:  st.activeHostCSPSO,
+				UserData: st.activeCSUserData,
 			}
 			csVA := st.activeCSRootVA
 			csSz := st.activeCSRootSize
@@ -1215,9 +1266,7 @@ func newD3D12XDevice() uintptr {
 			if len(csData) < 32 {
 				return
 			}
-			go func() {
-				psoCompileSem <- struct{}{}
-				defer func() { <-psoCompileSem }()
+			compileCS := func() {
 				csC, err := shader.ParseDXBC(csData)
 				if err != nil {
 					return
@@ -1246,7 +1295,18 @@ func newD3D12XDevice() uintptr {
 					"guestPSO", fmt.Sprintf("0x%X", psoObj),
 					"hostPSO", fmt.Sprintf("0x%X", hPSO),
 					"cs", fmt.Sprintf("%d/%d ins (%dB)", csDX.LoweredInsts, csDX.TotalInsts, len(csDX.Bytecode)))
-			}()
+			}
+			// Les petits/moyens Compute DXIL (~2 ms en pur Go) sont compilés en synchrone afin que
+			// les dispatches critiques (culling/skinning/lighting) s'exécutent dès la toute première frame 3D.
+			if len(csData) <= 16384 {
+				compileCS()
+			} else {
+				go func() {
+					psoCompileSem <- struct{}{}
+					defer func() { <-psoCompileSem }()
+					compileCS()
+				}()
+			}
 			return
 		}
 		if !gp.hasVS || !gp.hasPS {
@@ -1259,7 +1319,7 @@ func newD3D12XDevice() uintptr {
 		if len(vsData) < 32 || len(psData) < 32 {
 			return
 		}
-		runGraphicsCompile := func(asyncLarge bool) {
+		runGraphicsCompile := func(is3DPhase bool, asyncLarge bool) {
 			if gpuTrace {
 				slog.Info("GPU_TRACE Active PSO bound",
 					"pso", fmt.Sprintf("0x%X", psoObj),
@@ -1288,7 +1348,7 @@ func newD3D12XDevice() uintptr {
 			// Pour les shaders 3D (sans InputLayout Scaleform/UI ou gros shaders > 512 octets de code RDNA2),
 			// traduire directement RDNA2 -> DXIL SM 6.6 en pur Go (SSA, ~2 ms/shader, zéro FXC/DXC, 256 VGPRs & Bindless).
 			// Les petits shaders UI/Scaleform/Artworks restent sur le chemin HLSL éprouvé.
-			is3DShader := (!asyncLarge && (len(gp.inputElems) == 0 || len(vsProgs[0].Code) > 512 || len(psProgs[0].Code) > 512)) ||
+			is3DShader := (is3DPhase && (len(gp.inputElems) == 0 || len(vsProgs[0].Code) > 512 || len(psProgs[0].Code) > 512)) ||
 				len(vsProgs[0].Code) > 1024 || len(psProgs[0].Code) > 1024
 			if is3DShader {
 				vsDX, verr := shader.EmitDXIL(vsC, vsProgs[0])
@@ -1434,16 +1494,21 @@ func newD3D12XDevice() uintptr {
 				slog.Info("GPU_TRACE PSO missing ops", "guestPSO", fmt.Sprintf("0x%X", psoObj), "vsMissing", vsOut.MissingOps, "psMissing", psOut.MissingOps)
 			}
 		}
-		// Après l'UI initiale (> 5 000 draws), toute compilation de PSO 3D (ParseDXBC+EmitHLSL+D3DCompile)
-		// passe en arrière-plan pour garantir que le thread de rendu ne dépasse jamais le watchdog 30s.
+		// Après l'UI initiale (> 5 000 draws), les shaders 3D compacts (<= 32 Ko DXBC, ~2 ms en DXIL pur Go)
+		// sont compilés en synchrone pour rendre les passes post-process/géométrie dès la toute première frame 3D.
+		// Les méga-shaders (> 32 Ko) passent en arrière-plan.
 		if st.drawCalls.Load() > 5000 {
-			go func() {
-				psoCompileSem <- struct{}{}
-				defer func() { <-psoCompileSem }()
-				runGraphicsCompile(false)
-			}()
+			if len(vsData)+len(psData) <= 32768 {
+				runGraphicsCompile(true, true)
+			} else {
+				go func() {
+					psoCompileSem <- struct{}{}
+					defer func() { <-psoCompileSem }()
+					runGraphicsCompile(true, false)
+				}()
+			}
 		} else {
-			runGraphicsCompile(true)
+			runGraphicsCompile(false, true)
 		}
 	}
 	cbListSetPSO := syscall.NewCallback(func(this, pso uintptr) uintptr {
@@ -1671,18 +1736,110 @@ func newD3D12XDevice() uintptr {
 	cbListWrite32 := syscall.NewCallback(func(this, addr, val, flush, flags uintptr) uintptr {
 		listSlotHits[71].Add(1)
 		if addr >= 0x10000 && addr < 0x800000000000 {
-			atomic.StoreUint32((*uint32)(osPtr(addr)), uint32(val))
+			st.mu.Lock()
+			st.listOps[this] = append(st.listOps[this], pendingListOp{kind: 0, dst: addr, val: uint64(uint32(val)), flags: uint32(flags)})
+			st.mu.Unlock()
 		}
 		return 0
 	})
 	cbListWrite64 := syscall.NewCallback(func(this, addr, val, flush, flags uintptr) uintptr {
 		listSlotHits[72].Add(1)
 		if addr >= 0x10000 && addr < 0x800000000000 {
-			v := uint64(val)
-			if uint32(flags) == 1 || uint32(flags) == 2 { // GPU_TIMESTAMP / SYSTEM_TIMESTAMP
-				v = uint64(time.Now().UnixNano() / 100) // ticks 10 MHz
+			st.mu.Lock()
+			st.listOps[this] = append(st.listOps[this], pendingListOp{kind: 1, dst: addr, val: uint64(val), flags: uint32(flags)})
+			st.mu.Unlock()
+		}
+		return 0
+	})
+	cbListCopyBufRegion := syscall.NewCallback(func(this, dstRes, dstOff, srcRes, srcOff, numBytes uintptr) uintptr {
+		listSlotHits[15].Add(1)
+		n := uint64(numBytes)
+		if n == 0 || n > (64<<20) || dstRes == 0 || srcRes == 0 {
+			return 0
+		}
+		st.mu.Lock()
+		dstVA := st.resGPUAddrs[dstRes]
+		srcVA := st.resGPUAddrs[srcRes]
+		if dstVA >= 0x10000 && srcVA >= 0x10000 {
+			st.listOps[this] = append(st.listOps[this], pendingListOp{
+				kind: 2,
+				dst:  uintptr(dstVA + uint64(dstOff)),
+				src:  uintptr(srcVA + uint64(srcOff)),
+				size: n,
+			})
+		}
+		st.mu.Unlock()
+		return 0
+	})
+	cbListCopyResource := syscall.NewCallback(func(this, dstRes, srcRes, flags uintptr) uintptr {
+		listSlotHits[86].Add(1)
+		if dstRes == 0 || srcRes == 0 {
+			return 0
+		}
+		st.mu.Lock()
+		dstVA := st.resGPUAddrs[dstRes]
+		srcVA := st.resGPUAddrs[srcRes]
+		d := st.resDescs[srcRes]
+		var sz uint64
+		if d.Dimension == 1 {
+			sz = d.Width
+		} else if d.Width > 0 && d.Height > 0 {
+			bpe, blk, _ := gpu.DXGIFormatMetrics(d.Format)
+			if blk > 0 && bpe > 0 {
+				sz = ((d.Width + uint64(blk) - 1) / uint64(blk)) * ((uint64(d.Height) + uint64(blk) - 1) / uint64(blk)) * uint64(bpe)
 			}
-			atomic.StoreUint64((*uint64)(osPtr(addr)), v)
+		}
+		if sz > 0 && sz <= (64<<20) && dstVA >= 0x10000 && srcVA >= 0x10000 {
+			st.listOps[this] = append(st.listOps[this], pendingListOp{kind: 2, dst: uintptr(dstVA), src: uintptr(srcVA), size: sz})
+		}
+		st.mu.Unlock()
+		return 0
+	})
+	cbListSetGfxRootConst := syscall.NewCallback(func(this, rootIdx, srcData, dstOff uintptr) uintptr {
+		listSlotHits[38].Add(1)
+		idx := uint32(rootIdx) + uint32(dstOff)
+		if idx < 16 {
+			st.mu.Lock()
+			st.activeGfxUserData[idx] = uint32(srcData)
+			st.mu.Unlock()
+		}
+		return 0
+	})
+	cbListSetGfxRootConsts := syscall.NewCallback(func(this, rootIdx, numVals, srcPtr, dstOff uintptr) uintptr {
+		listSlotHits[40].Add(1)
+		cnt := uint32(numVals)
+		base := uint32(dstOff)
+		if cnt > 0 && cnt <= 32 && srcPtr >= 0x10000 && srcPtr < 0x800000000000 && isGuestReadable(srcPtr, uint64(cnt)*4) {
+			vals := unsafe.Slice((*uint32)(osPtr(srcPtr)), cnt)
+			st.mu.Lock()
+			for i := uint32(0); i < cnt && base+i < 16; i++ {
+				st.activeGfxUserData[base+i] = vals[i]
+			}
+			st.mu.Unlock()
+		}
+		return 0
+	})
+	cbListSetCSRootConst := syscall.NewCallback(func(this, rootIdx, srcData, dstOff uintptr) uintptr {
+		listSlotHits[37].Add(1)
+		idx := uint32(rootIdx) + uint32(dstOff)
+		if idx < 16 {
+			st.mu.Lock()
+			st.activeCSUserData[idx] = uint32(srcData)
+			st.mu.Unlock()
+		}
+		return 0
+	})
+	cbListSetCSRootConsts := syscall.NewCallback(func(this, rootIdx, numVals, srcPtr, dstOff uintptr) uintptr {
+		listSlotHits[39].Add(1)
+		cnt := uint32(numVals)
+		base := uint32(dstOff)
+		if cnt > 0 && cnt <= 32 && srcPtr >= 0x10000 && srcPtr < 0x800000000000 && isGuestReadable(srcPtr, uint64(cnt)*4) {
+			vals := unsafe.Slice((*uint32)(osPtr(srcPtr)), cnt)
+			st.mu.Lock()
+			for i := uint32(0); i < cnt && base+i < 16; i++ {
+				st.activeCSUserData[base+i] = vals[i]
+			}
+			st.mu.Unlock()
 		}
 		return 0
 	})
@@ -1729,6 +1886,7 @@ func newD3D12XDevice() uintptr {
 		return 0
 	})
 	var indirectDrawOnce atomic.Bool
+	var indirectSkipLogs atomic.Int32
 	cbListExecuteIndirect := syscall.NewCallback(func(this, sig, maxCount, argBuf, argOff, countBuf, countOff uintptr) uintptr {
 		inIndirect.Store(true)
 		defer inIndirect.Store(false)
@@ -1741,7 +1899,12 @@ func newD3D12XDevice() uintptr {
 			cntBase = st.resGPUAddrs[countBuf]
 		}
 		st.mu.Unlock()
-		if !hasSig || !cs.valid || (cs.kind != 0 && cs.kind != 1) || argBase == 0 {
+		if !hasSig || !cs.valid || (cs.kind != 0 && cs.kind != 1 && cs.kind != 2) || argBase == 0 {
+			if indirectSkipLogs.Add(1) <= 5 {
+				slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect ignoré",
+					"hasSig", hasSig, "valid", cs.valid, "kind", cs.kind,
+					"argBase", fmt.Sprintf("0x%X", argBase), "maxCount", uint32(maxCount))
+			}
 			return 0
 		}
 		argVA := argBase + uint64(argOff)
@@ -1789,6 +1952,26 @@ func newD3D12XDevice() uintptr {
 						slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif", "kind", "DRAW", "count", cnt, "vtx", vtxCount, "inst", instCount)
 					}
 				}
+			} else if cs.kind == 2 { // DISPATCH (12 octets)
+				if !isGuestReadable(ea, 12) {
+					break
+				}
+				gx := *(*uint32)(osPtr(ea + 0))
+				gy := *(*uint32)(osPtr(ea + 4))
+				gz := *(*uint32)(osPtr(ea + 8))
+				if gx > 0 && gx <= 65536 && gy > 0 && gy <= 65536 && gz > 0 && gz <= 65536 {
+					st.dispatchCalls.Add(1)
+					st.mu.Lock()
+					if len(st.frameDispatches) < 64 && st.activeHostCSPSO != 0 {
+						st.frameDispatches = append(st.frameDispatches, gpu.HostDispatchPass{
+							X: gx, Y: gy, Z: gz, HostPSO: st.activeHostCSPSO, UserData: st.activeCSUserData,
+						})
+					}
+					st.mu.Unlock()
+					if indirectDrawOnce.CompareAndSwap(false, true) {
+						slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif", "kind", "DISPATCH", "count", cnt, "x", gx, "y", gy, "z", gz)
+					}
+				}
 			} else { // DRAW_INDEXED (20 octets)
 				if !isGuestReadable(ea, 20) {
 					break
@@ -1830,12 +2013,18 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[12] = cbListDrawInst            // DrawInstanced
 	cmdListSlots[13] = cbListDrawIdx             // DrawIndexedInstanced
 	cmdListSlots[14] = cbListDispatch            // Dispatch
+	cmdListSlots[15] = cbListCopyBufRegion       // CopyBufferRegion
 	cmdListSlots[16] = cbListCopyTexRegion       // CopyTextureRegion
+	cmdListSlots[17] = cbListCopyResource        // CopyResource
 	cmdListSlots[20] = cbListSetTopo             // IASetPrimitiveTopology
 	cmdListSlots[25] = cbListSetPSO              // SetPipelineState
 	cmdListSlots[32] = cbListSetDescriptorHeaps  // SetDescriptorHeaps (Xbox #32 = PC #28)
 	cmdListSlots[35] = cbListSetComputeRootTable // SetComputeRootDescriptorTable (Xbox #35 = PC #31)
 	cmdListSlots[36] = cbListSetRootTable        // SetGraphicsRootDescriptorTable (Xbox #36 = PC #32)
+	cmdListSlots[37] = cbListSetCSRootConst      // SetComputeRoot32BitConstant (Xbox #37)
+	cmdListSlots[38] = cbListSetGfxRootConst     // SetGraphicsRoot32BitConstant (Xbox #38)
+	cmdListSlots[39] = cbListSetCSRootConsts     // SetComputeRoot32BitConstants (Xbox #39)
+	cmdListSlots[40] = cbListSetGfxRootConsts    // SetGraphicsRoot32BitConstants (Xbox #40)
 	cmdListSlots[41] = cbListSetComputeRootCBV   // SetComputeRootConstantBufferView (Xbox #41 = PC #37)
 	cmdListSlots[42] = cbListSetRootCBV          // SetGraphicsRootConstantBufferView (Xbox #42 = PC #38)
 	cmdListSlots[43] = cbListSetComputeRootSRV   // SetComputeRootShaderResourceView (Xbox #43 = PC #39)
@@ -1847,11 +2036,14 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[60] = cbListCopyMem             // CopyMemoryToMemoryX (2020, 0x1E0)
 	cmdListSlots[61] = cbListExecuteIndirect     // ExecuteIndirect (2026 +2, 0x1E8)
 	cmdListSlots[62] = cbListCopyMem             // CopyMemoryToMemoryX (2026 +2, 0x1F0)
-	cmdListSlots[71] = cbListWrite32      // WriteValueBottomOfPipe 32-bit (2026 +2, 0x238)
-	cmdListSlots[72] = cbListWrite64      // WriteValueBottomOfPipe 64-bit / Timestamp (2026 +2, 0x240)
-	cmdListSlots[78] = cbListDispatch     // DispatchX (2020, 0x270)
-	cmdListSlots[80] = cbListDispatch     // DispatchX (2026 +2, 0x280)
-	cmdListSlots[81] = cbListDrawIdxX     // DrawIndexedX (0x288)
+	cmdListSlots[71] = cbListWrite32             // WriteValueBottomOfPipe 32-bit (2026 +2, 0x238)
+	cmdListSlots[72] = cbListWrite64             // WriteValueBottomOfPipe 64-bit / Timestamp (2026 +2, 0x240)
+	cmdListSlots[78] = cbListDispatch            // DispatchX (2020, 0x270)
+	cmdListSlots[80] = cbListDispatch            // DispatchX (2026 +2, 0x280)
+	cmdListSlots[81] = cbListDrawIdxX            // DrawIndexedX (0x288)
+	cmdListSlots[85] = cbListCopyTexRegion       // CopyTextureRegionX (2026 +2, 0x2A8)
+	cmdListSlots[86] = cbListCopyResource        // CopyResourceX (2026 +2, 0x2B0)
+	cmdListSlots[139] = cbListResetX             // ResetX (2026 +2, 0x458)
 	var dispatchMeshOnce atomic.Bool
 	cbListDispatchMesh := syscall.NewCallback(func(this, x, y, z uintptr) uintptr {
 		listSlotHits[129].Add(1)

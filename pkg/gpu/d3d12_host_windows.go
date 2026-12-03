@@ -673,11 +673,17 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 					if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
 						cbSlot := uint64((idxCS+480)%512) * 16384
-						dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 8<<20)[cbSlot : cbSlot+16384]
+						dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 16<<20)[cbSlot : cbSlot+16384]
 						clear(dstCB)
 						if len(cs.CBData) > 0 {
-							copy(dstCB, cs.CBData)
+							cpN := len(cs.CBData)
+							if cpN > 16128 {
+								cpN = 16128
+							}
+							copy(dstCB[:cpN], cs.CBData[:cpN])
 						}
+						ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 16)
+						copy(ud, cs.UserData[:])
 						_ = comCall(h.CmdList, 37, 0, uintptr(h.UploadCBGPU+cbSlot)) // SetComputeRootConstantBufferView(param=0, b0)
 					}
 					_ = comCall(h.CmdList, 25, cs.HostPSO) // SetPipelineState
@@ -784,12 +790,15 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				vbOff := uint64(0)
 				ibOff := uint64(0)
 				yuvRenderedThisFrame := false
+				bbDrawnThisFrame := false
+				rtHasDraws := make(map[uint64]bool, 32)
 				for idxPass, d := range draws {
 					if d.IsDepthClear {
 						continue
 					}
 					if d.IsClear {
 						if useOffscreenRT && d.TargetVA != 0 && !isBackbuffer(d.TargetVA) {
+							rtHasDraws[d.TargetVA] = false
 							if rt := h.ensureHostRT(d.TargetVA); rt != nil {
 								if rt.state != 0x4 {
 									if h.NullSRVGPU != 0 {
@@ -890,6 +899,17 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 										// par un RT UI vide/gris (0x105B7A0000) dans la même trame.
 										continue
 									}
+									if bbDrawnThisFrame {
+										// Un rendu 3D a déjà été écrit dans le backbuffer sur cette trame :
+										// - si srcRT vient d'être effacé (UI transparente vide, 0 draw), ignorer pour ne pas effacer la 3D !
+										// - si srcRT contient une UI réelle et un PSO alpha-blended est présent, dessiner en alpha-blend au lieu de CopyResource opaque !
+										if !rtHasDraws[d.SRVGuestVA] {
+											continue
+										}
+										if d.HostPSO != 0 {
+											goto bindSRVFully
+										}
+									}
 									dstRes = bb
 								} else if drt, dok := h.RTCache[curTargetVA]; dok && drt != nil {
 									dstRes = drt.res
@@ -909,10 +929,16 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brDst2)))
 									if dstRT != nil {
 										dstRT.state = 0x4
+										if rtHasDraws[d.SRVGuestVA] {
+											rtHasDraws[curTargetVA] = true
+										}
+									} else {
+										bbDrawnThisFrame = true
 									}
 									continue
 								}
 							}
+						bindSRVFully:
 							if srcRT.state != 0xC0 {
 								br := d3d12ResourceBarrier{Resource: srcRT.res, Subresource: 0xFFFFFFFF, StateBefore: srcRT.state, StateAfter: 0xC0 /* NON_PIXEL | PIXEL_SHADER_RESOURCE */}
 								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br)))
@@ -1035,22 +1061,38 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						dstVS := cbAll[vsSlot : vsSlot+16384]
 						clear(dstVS)
 						if len(d.CBData) > 0 {
-							copy(dstVS, d.CBData)
+							cpN := len(d.CBData)
+							if cpN > 16128 {
+								cpN = 16128
+							}
+							copy(dstVS[:cpN], d.CBData[:cpN])
 						} else {
 							*(*uint32)(unsafe.Pointer(&dstVS[0])) = d.FrameNumber
 							*(*uint32)(unsafe.Pointer(&dstVS[4])) = d.PassIndex
 							*(*uint32)(unsafe.Pointer(&dstVS[8])) = total
 						}
+						udVS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstVS[16128])), 16)
+						copy(udVS, d.UserData[:])
 						_ = comCall(h.CmdList, 38, 0, uintptr(h.UploadCBGPU+vsSlot)) // b0 (VS)
 
 						psSlot := uint64((idxPass*2+1)%1024) * 16384
 						dstPS := cbAll[psSlot : psSlot+16384]
 						clear(dstPS)
 						if len(d.PSCBData) > 0 {
-							copy(dstPS, d.PSCBData)
+							cpN := len(d.PSCBData)
+							if cpN > 16128 {
+								cpN = 16128
+							}
+							copy(dstPS[:cpN], d.PSCBData[:cpN])
 						} else if len(d.CBData) > 0 {
-							copy(dstPS, d.CBData)
+							cpN := len(d.CBData)
+							if cpN > 16128 {
+								cpN = 16128
+							}
+							copy(dstPS[:cpN], d.CBData[:cpN])
 						}
+						udPS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstPS[16128])), 16)
+						copy(udPS, d.UserData[:])
 						_ = comCall(h.CmdList, 38, 2, uintptr(h.UploadCBGPU+psSlot)) // b1 (PS)
 					}
 					// Expansion Xbox RECTLIST (topo=17, 3 sommets par rectangle -> 2 triangles = 6 sommets, tout stride >= 12)
@@ -1174,10 +1216,20 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							ibOff = (ibOff + nBytes + 255) &^ 255
 							// ID3D12GraphicsCommandList::DrawIndexedInstanced (slot 13)
 							_ = comCall(h.CmdList, 13, uintptr(d.VertexCount), uintptr(d.InstanceCount), uintptr(d.StartVertex), uintptr(d.BaseVertex), uintptr(d.StartInstance))
+							if curTargetVA != 0 {
+								rtHasDraws[curTargetVA] = true
+							} else {
+								bbDrawnThisFrame = true
+							}
 							continue
 						}
 					}
 					_ = comCall(h.CmdList, 12, uintptr(drawCnt), uintptr(d.InstanceCount), uintptr(d.StartVertex), uintptr(d.StartInstance))
+					if curTargetVA != 0 {
+						rtHasDraws[curTargetVA] = true
+					} else {
+						bbDrawnThisFrame = true
+					}
 				}
 				if !yuvRenderedThisFrame && h.lastYUVTargetVA != 0 {
 					h.framesSinceYUV++

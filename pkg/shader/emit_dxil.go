@@ -101,6 +101,14 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 
 	if stg == dxil.StageVS {
 		sh.Inputs = toDXILSig(inSig, false)
+		// Si le VS 3D n'a pas d'InputLayout classique (fetch manuel via MUBUF/MTBUF ou triangle procédural),
+		// déclarer automatiquement SV_VertexID (v0) et SV_InstanceID (v1) comme sur RDNA2 matériel.
+		if len(sh.Inputs) == 0 {
+			sh.Inputs = []dxil.SigElement{
+				{Name: "SV_VertexID", Index: 0, Kind: 1, Comp: 5, Interp: 0, HasRow: true, Row: 0, Col: 0, Cols: 1, Usage: 0x1},
+				{Name: "SV_InstanceID", Index: 0, Kind: 2, Comp: 5, Interp: 0, HasRow: true, Row: 1, Col: 0, Cols: 1, Usage: 0x1},
+			}
+		}
 		if len(outSig) > 0 {
 			sh.Outputs = toDXILSig(outSig, true)
 		} else {
@@ -180,24 +188,6 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	boolToI32 := func(v dxil.V) dxil.V { return m.Select(b, v, allOnes, zeroI32) }
 	i32ToBool := func(v dxil.V) dxil.V { return m.Cmp(b, dxil.PredNE, v, zeroI32) }
 
-	// Entrées selon l'étage
-	if stg == dxil.StageVS {
-		vIdx := 0
-		for sigID, el := range sh.Inputs {
-			for col := uint8(0); col < el.Cols && vIdx < 256; col++ {
-				vReg[vIdx] = asI32(sh.LoadInputF32(b, uint32(sigID), zeroI32, col))
-				vIdx++
-			}
-		}
-	} else if stg == dxil.StageCS {
-		sReg[0] = sh.GroupID(b, 0)
-		sReg[1] = sh.GroupID(b, 1)
-		sReg[2] = sh.GroupID(b, 2)
-		vReg[0] = sh.ThreadIDInGroup(b, 0)
-		vReg[1] = sh.ThreadIDInGroup(b, 1)
-		vReg[2] = sh.ThreadIDInGroup(b, 2)
-	}
-
 	// CBV racine paresseux (b0 pour VS/CS, b1 pour PS) — toujours émis dans sh.Entry pour dominer tout le CFG.
 	cbSlot := uint32(0)
 	if stg == dxil.StagePS {
@@ -217,6 +207,114 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		comp := (byteOff >> 2) & 3
 		v4 := sh.CBufferLoadF32(b, getCB(), m.I32(regIdx))
 		return asI32(v4[comp])
+	}
+	readCBDynamic := func(byteOffV dxil.V) dxil.V {
+		regIdx := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, byteOffV, m.I32(4)), m.I32(4095))
+		comp := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, byteOffV, m.I32(2)), m.I32(3))
+		v4 := sh.CBufferLoadF32(b, getCB(), regIdx)
+		r01 := m.Select(b, m.Cmp(b, dxil.PredEQ, comp, zeroI32), asI32(v4[0]), asI32(v4[1]))
+		r23 := m.Select(b, m.Cmp(b, dxil.PredEQ, comp, m.I32(2)), asI32(v4[2]), asI32(v4[3]))
+		return m.Select(b, m.Cmp(b, dxil.PredULTI, comp, m.I32(2)), r01, r23)
+	}
+
+	// Pré-scan des SGPRs UserData (s0..s15) réellement lus en entrée avant toute écriture dans le bloc d'entrée.
+	// Évite de déclarer un Root CBV inutile sur les shaders purement calcul/bindless qui n'utilisent aucun UserData.
+	var userDataLiveIn [16]bool
+	{
+		var writtenEntry [16]bool
+		if stg == dxil.StageCS {
+			writtenEntry[0], writtenEntry[1], writtenEntry[2] = true, true, true
+		}
+		inEntry := true
+		markRead := func(src uint32) {
+			if src < 16 && !writtenEntry[src] {
+				userDataLiveIn[src] = true
+			}
+		}
+		markWrite := func(dst uint32) {
+			if inEntry && dst < 16 {
+				writtenEntry[dst] = true
+			}
+		}
+		for _, ins := range insts {
+			w0, w1 := ins.Word0, ins.Word1
+			switch ins.Encoding {
+			case EncSOPP:
+				op := (w0 >> 16) & 0x7F
+				if op == 2 || (op >= 4 && op <= 9) {
+					inEntry = false
+				}
+			case EncSOP1:
+				markRead(w0 & 0xFF)
+				markWrite((w0 >> 16) & 0x7F)
+			case EncSOP2:
+				markRead(w0 & 0xFF)
+				markRead((w0 >> 8) & 0xFF)
+				markWrite((w0 >> 16) & 0x7F)
+			case EncSOPK:
+				op := (w0 >> 23) & 0x1F
+				dst := (w0 >> 16) & 0x7F
+				if op != 0x00 { // s_movk_i32 écrit sans lire
+					markRead(dst)
+				}
+				markWrite(dst)
+			case EncSOPC:
+				markRead(w0 & 0xFF)
+				markRead((w0 >> 8) & 0xFF)
+			case EncSMEM:
+				if soff := (w1 >> 25) & 0x7F; soff < 16 {
+					markRead(soff)
+				}
+				markWrite((w0 >> 6) & 0x7F)
+			case EncVOP1:
+				markRead(w0 & 0x1FF)
+			case EncVOP2, EncVOPC:
+				markRead(w0 & 0x1FF)
+			case EncVOP3, EncVOP3P:
+				markRead(w1 & 0x1FF)
+				markRead((w1 >> 9) & 0x1FF)
+				markRead((w1 >> 18) & 0x1FF)
+			}
+		}
+	}
+
+	// Entrées selon l'étage + UserData SGPRs live-in (chargés depuis les 64 octets hauts du Root CBV à 16128..16191).
+	const userDataCBOffset uint32 = 16128 // cbuffer reg 1008..1011
+	if stg == dxil.StageVS {
+		for i := 0; i < 16; i++ {
+			if userDataLiveIn[i] {
+				sReg[i] = readCB(userDataCBOffset + uint32(i)*4)
+			}
+		}
+		vIdx := 0
+		for sigID, el := range sh.Inputs {
+			for col := uint8(0); col < el.Cols && vIdx < 256; col++ {
+				if el.Comp == 4 || el.Comp == 5 || el.Kind == 1 || el.Kind == 2 {
+					vReg[vIdx] = sh.LoadInputI32(b, uint32(sigID), zeroI32, col)
+				} else {
+					vReg[vIdx] = asI32(sh.LoadInputF32(b, uint32(sigID), zeroI32, col))
+				}
+				vIdx++
+			}
+		}
+	} else if stg == dxil.StagePS {
+		for i := 0; i < 16; i++ {
+			if userDataLiveIn[i] {
+				sReg[i] = readCB(userDataCBOffset + uint32(i)*4)
+			}
+		}
+	} else if stg == dxil.StageCS {
+		sReg[0] = sh.GroupID(b, 0)
+		sReg[1] = sh.GroupID(b, 1)
+		sReg[2] = sh.GroupID(b, 2)
+		for i := 3; i < 16; i++ {
+			if userDataLiveIn[i] {
+				sReg[i] = readCB(userDataCBOffset + uint32(i)*4)
+			}
+		}
+		vReg[0] = sh.ThreadIDInGroup(b, 0)
+		vReg[1] = sh.ThreadIDInGroup(b, 1)
+		vReg[2] = sh.ThreadIDInGroup(b, 2)
 	}
 
 	// Mémoire partagée LDS paresseuse (addrspace 3, 8192 dwords = 32 KiB)
@@ -481,6 +579,8 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			res = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 33, aI)
 		case 0x3B: // v_ffbl_b32 -> FirstBitLo (dx.op.unaryBits.i32, op=32)
 			res = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 32, aI)
+		case 0x38: // v_bfrev_b32 -> Bfrev (dx.op.unary.i32, op=30)
+			res = sh.Op(b, "unary.i32", dxil.AttrReadNone, sh.T.I32, 30, aI)
 		default:
 			return false
 		}
@@ -604,6 +704,34 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					sReg[sdst] = aI
 				}
 				ok = true
+			case 0x0B: // s_brev_b32
+				if sdst < 106 {
+					sReg[sdst] = sh.Op(b, "unary.i32", dxil.AttrReadNone, sh.T.I32, 30, aI)
+				}
+				ok = true
+			case 0x0D: // s_bcnt1_i32_b32 -> Countbits (op=31)
+				if sdst < 106 {
+					sReg[sdst] = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 31, aI)
+					scc = m.Cmp(b, dxil.PredNE, sReg[sdst], zeroI32)
+				}
+				ok = true
+			case 0x13: // s_ff1_i32_b32 -> FirstBitLo (op=32)
+				if sdst < 106 {
+					sReg[sdst] = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 32, aI)
+				}
+				ok = true
+			case 0x15: // s_flbit_i32_b32 -> FirstBitHi (op=33)
+				if sdst < 106 {
+					sReg[sdst] = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 33, aI)
+				}
+				ok = true
+			case 0x1A: // s_abs_i32
+				if sdst < 106 {
+					neg := m.Bin(b, dxil.BinSub, zeroI32, aI)
+					sReg[sdst] = m.Select(b, m.Cmp(b, dxil.PredSLT, aI, zeroI32), neg, aI)
+					scc = m.Cmp(b, dxil.PredNE, sReg[sdst], zeroI32)
+				}
+				ok = true
 			case 0x20, 0x24: // s_and_saveexec_b64 / s_and_saveexec_b32
 				if sdst < 106 {
 					sReg[sdst] = boolToI32(execMask)
@@ -700,6 +828,12 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				res, ok = m.Bin(b, dxil.BinAnd, aI, m.Bin(b, dxil.BinXor, bI, allOnes)), true
 			case 0x16, 0x17: // s_orn2_b32 / b64
 				res, ok = m.Bin(b, dxil.BinOr, aI, m.Bin(b, dxil.BinXor, bI, allOnes)), true
+			case 0x18, 0x19: // s_nand_b32 / b64
+				res, ok = m.Bin(b, dxil.BinXor, m.Bin(b, dxil.BinAnd, aI, bI), allOnes), true
+			case 0x1A, 0x1B: // s_nor_b32 / b64
+				res, ok = m.Bin(b, dxil.BinXor, m.Bin(b, dxil.BinOr, aI, bI), allOnes), true
+			case 0x22, 0x23: // s_xnor_b32 / b64
+				res, ok = m.Bin(b, dxil.BinXor, m.Bin(b, dxil.BinXor, aI, bI), allOnes), true
 			case 0x1C, 0x1D: // s_lshl_b32 / b64
 				res, ok = m.Bin(b, dxil.BinShl, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), true
 			case 0x1E, 0x1F: // s_lshr_b32 / b64
@@ -840,6 +974,38 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			case op == 0x169: // v_mul_lo_u32
 				writeV(vdst, m.Bin(b, dxil.BinMul, aI, bI))
 				ok = true
+			case op == 0x16A: // v_mul_hi_u32
+				sh.Flags |= dxil.FlagInt64
+				a64 := m.Cast(b, dxil.CastZExt, aI, sh.T.I64)
+				b64 := m.Cast(b, dxil.CastZExt, bI, sh.T.I64)
+				prod := m.Bin(b, dxil.BinMul, a64, b64)
+				hi := m.Cast(b, dxil.CastTrunc, m.Bin(b, dxil.BinLShr, prod, m.IntConst(sh.T.I64, 32)), sh.T.I32)
+				writeV(vdst, hi)
+				ok = true
+			case op == 0x16C: // v_mul_hi_i32
+				sh.Flags |= dxil.FlagInt64
+				a64 := m.Cast(b, dxil.CastSExt, aI, sh.T.I64)
+				b64 := m.Cast(b, dxil.CastSExt, bI, sh.T.I64)
+				prod := m.Bin(b, dxil.BinMul, a64, b64)
+				hi := m.Cast(b, dxil.CastTrunc, m.Bin(b, dxil.BinLShr, prod, m.IntConst(sh.T.I64, 32)), sh.T.I32)
+				writeV(vdst, hi)
+				ok = true
+			case op == 0x2F5, op == 0x2F6: // v_cvt_pk_u16_u32 / v_cvt_pk_i16_i32
+				lo := m.Bin(b, dxil.BinAnd, aI, m.I32(0xFFFF))
+				hi := m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAnd, bI, m.I32(0xFFFF)), m.I32(16))
+				writeV(vdst, m.Bin(b, dxil.BinOr, lo, hi))
+				ok = true
+			case op == 0x366: // v_dot2_f32_f16 (f16x2 dot product + cF)
+				a0 := f16ToF32(m.Bin(b, dxil.BinAnd, aI, m.I32(0xFFFF)))
+				a1 := f16ToF32(m.Bin(b, dxil.BinLShr, aI, m.I32(16)))
+				b0 := f16ToF32(m.Bin(b, dxil.BinAnd, bI, m.I32(0xFFFF)))
+				b1 := f16ToF32(m.Bin(b, dxil.BinLShr, bI, m.I32(16)))
+				dot := sh.FMA(b, a1, b1, sh.FMA(b, a0, b0, cF))
+				if clamp {
+					dot = sh.UnaryF32(b, 7, dot)
+				}
+				writeV(vdst, asI32(dot))
+				ok = true
 			case op == 0x148 || op == 0x149: // v_bfe_u32 / v_bfe_i32
 				shAmt := m.Bin(b, dxil.BinAnd, bI, m.I32(31))
 				wAmt := m.Bin(b, dxil.BinAnd, cI, m.I32(31))
@@ -941,6 +1107,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			op := (ins.Word0 >> 18) & 0xFF
 			sdata := (ins.Word0 >> 6) & 0x7F
 			off := ins.Word1 & 0x1FFFFF
+			soff := (ins.Word1 >> 25) & 0x7F
 			count := uint32(0)
 			switch op {
 			case 0x00, 0x08:
@@ -959,8 +1126,16 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					cbDescSlot = off / 32
 					foundCBSlot = true
 				}
-				for k := uint32(0); k < count && sdata+k < 106; k++ {
-					sReg[sdata+k] = readCB(off + k*4)
+				if soff < 106 {
+					// Indexation dynamique CBV (ex: matrices d'instances/os 3D via s_load_dwordx4 ..., soff)
+					baseOff := m.Bin(b, dxil.BinAdd, sReg[soff], m.I32(off))
+					for k := uint32(0); k < count && sdata+k < 106; k++ {
+						sReg[sdata+k] = readCBDynamic(m.Bin(b, dxil.BinAdd, baseOff, m.I32(k*4)))
+					}
+				} else {
+					for k := uint32(0); k < count && sdata+k < 106; k++ {
+						sReg[sdata+k] = readCB(off + k*4)
+					}
 				}
 				ok = true
 			}
@@ -971,11 +1146,19 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				op = (ins.Word0 >> 16) & 0x7
 			}
 			immOff := ins.Word0 & 0xFFF
+			offen := (ins.Word0>>12)&1 != 0
+			idxen := (ins.Word0>>13)&1 != 0
 			vaddr := ins.Word1 & 0xFF
 			vdata := (ins.Word1 >> 8) & 0xFF
 			srsrc := (ins.Word1 >> 16) & 0x1F
 			soff := (ins.Word1 >> 24) & 0xFF
-			offVal := m.Bin(b, dxil.BinAdd, vReg[vaddr], m.I32(immOff))
+			offVal := m.I32(immOff)
+			if offen {
+				offVal = m.Bin(b, dxil.BinAdd, offVal, vReg[vaddr])
+			} else if idxen {
+				// Mode idxen (fetch de sommet/enregistrement indexé) : stride par défaut 16 octets
+				offVal = m.Bin(b, dxil.BinAdd, offVal, m.Bin(b, dxil.BinShl, vReg[vaddr], m.I32(4)))
+			}
 			if soff < 106 {
 				offVal = m.Bin(b, dxil.BinAdd, offVal, sReg[soff])
 			}

@@ -152,6 +152,13 @@ func (s *Shader) LoadInputF32(b int, sigID uint32, row V, col uint8) V {
 		s.M.I32(sigID), row, s.M.I8(col), s.M.Undef(s.T.I32))
 }
 
+// LoadInputI32 lit une composante int32/uint32 d'une entrée de signature (dx.op.loadInput.i32, op=4),
+// indispensable pour SV_VertexID (kind=1), SV_InstanceID (kind=2) et les attributs entiers 3D.
+func (s *Shader) LoadInputI32(b int, sigID uint32, row V, col uint8) V {
+	return s.Op(b, "loadInput.i32", AttrReadNone, s.T.I32, 4,
+		s.M.I32(sigID), row, s.M.I8(col), s.M.Undef(s.T.I32))
+}
+
 // StoreOutputF32 écrit une composante float32 d'une sortie de signature (dx.op.storeOutput.f32, op=5).
 func (s *Shader) StoreOutputF32(b int, sigID uint32, row V, col uint8, val V) {
 	s.Op(b, "storeOutput.f32", AttrNoUnwind, s.T.Void, 5,
