@@ -114,7 +114,7 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		h.bindlessUploadOff = off + uint64(byteLen)
 
 		srv := d3d12BufferSRVDesc{
-			Format:                  41,     // DXGI_FORMAT_R32_TYPELESS
+			Format:                  39,     // DXGI_FORMAT_R32_TYPELESS (requis pour FLAG_RAW)
 			ViewDimension:           1,      // D3D12_SRV_DIMENSION_BUFFER
 			Shader4ComponentMapping: 0x1688, // DEFAULT
 			FirstElement:            off / 4,
@@ -158,7 +158,7 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 			return false
 		}
 		uav := d3d12BufferUAVDesc{
-			Format:        41, // DXGI_FORMAT_R32_TYPELESS
+			Format:        39, // DXGI_FORMAT_R32_TYPELESS (requis pour FLAG_RAW)
 			ViewDimension: 1,  // D3D12_UAV_DIMENSION_BUFFER
 			FirstElement:  0,
 			NumElements:   (1 << 20) / 4, // 1 MiB ComputeUAVBuf
