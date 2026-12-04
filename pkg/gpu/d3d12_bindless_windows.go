@@ -334,6 +334,39 @@ type d3d12Tex2DUAVDesc struct {
 				}
 				h.BindlessHashes[slot] = hash
 			} else if dim == 2 || dim == 3 || dim == 4 { // Texture1D/2D SRV
+				if !writeTex2DSRV(slot, va) && dim == 3 && mirroredTex < 16 && va >= 0x10000 {
+					// Upload à la volée des textures 2D du monde 3D (matériaux BC1..BC7 / RGBA8 / R8) depuis la RAM invitée
+					tw, th, tfmt, tswz := w[4], w[5], w[1], w[7]&0xFFFF
+					if tw >= 4 && tw <= 2048 && th >= 4 && th <= 2048 && tfmt != 0 {
+						var byteSz uint64
+						switch tfmt {
+						case 70, 71, 72, 79, 80, 81: // BC1 / BC4 (8 octets / bloc 4x4)
+							byteSz = uint64((tw+3)/4) * uint64((th+3)/4) * 8
+						case 73, 74, 75, 76, 77, 78, 82, 83, 84, 94, 95, 96, 97, 98, 99: // BC2/BC3/BC5/BC6H/BC7 (16 octets / bloc 4x4)
+							byteSz = uint64((tw+3)/4) * uint64((th+3)/4) * 16
+						case 60, 61, 62, 63, 64, 65: // R8
+							byteSz = uint64(tw) * uint64(th)
+						case 48, 49, 50, 51, 52, 53, 54, 56, 57: // RG8 / R16
+							byteSz = uint64(tw) * uint64(th) * 2
+						case 27, 28, 29, 30, 31, 32, 87, 91: // RGBA8 / BGRA8
+							byteSz = uint64(tw) * uint64(th) * 4
+						case 10, 11, 12, 13, 14: // RGBA16F
+							byteSz = uint64(tw) * uint64(th) * 8
+						}
+						if byteSz > 0 && byteSz <= (4<<20) && checkReadableCached(va, uint32(byteSz)) {
+							pix := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&va))), byteSz)
+							_ = h.ensureHostTexture(&HostTextureUpload{
+								GuestVA:   va,
+								Width:     tw,
+								Height:    th,
+								MipLevels: 1,
+								Format:    tfmt,
+								Swizzle:   tswz,
+								Pixels:    pix,
+							})
+						}
+					}
+				}
 				if writeTex2DSRV(slot, va) {
 					h.BindlessHashes[slot] = hash
 					mirroredTex++

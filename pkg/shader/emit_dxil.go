@@ -752,10 +752,13 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		return true
 	}
 
+	isCmpX := func(op uint32) bool {
+		return (op >= 0x20 && op < 0x40) || (op >= 0x90 && op < 0xA0) || (op >= 0xD0 && op < 0xE0)
+	}
 	emitCmp := func(op uint32, aI, bI, aF, bF dxil.V) (dxil.V, bool) {
 		low := op & 0x0F
 		switch {
-		case op >= 0x10 && op < 0x20: // f32
+		case (op >= 0x10 && op < 0x20) || (op >= 0x30 && op < 0x40): // v_cmp_*_f32 / v_cmpx_*_f32
 			preds := [16]uint8{
 				dxil.PredFalse, dxil.PredOLT, dxil.PredOEQ, dxil.PredOLE,
 				dxil.PredOGT, dxil.PredUNE, dxil.PredOGE, dxil.PredORD,
@@ -770,7 +773,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				return trueB, true
 			}
 			return m.Cmp(b, p, aF, bF), true
-		case op >= 0x80 && op < 0x90: // i32
+		case (op >= 0x80 && op < 0xA0): // v_cmp_*_i32 / v_cmpx_*_i32
 			switch low {
 			case 0:
 				return falseB, true
@@ -789,7 +792,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			default:
 				return trueB, true
 			}
-		case op >= 0xC0 && op < 0xD0: // u32
+		case (op >= 0xC0 && op < 0xE0): // v_cmp_*_u32 / v_cmpx_*_u32
 			switch low {
 			case 0:
 				return falseB, true
@@ -1097,7 +1100,12 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			vsrc1 := (ins.Word0 >> 9) & 0xFF
 			src0 := ins.Word0 & 0x1FF
 			if cVal, cok := emitCmp(op, readSrcI32(src0, ins.Literal), vReg[vsrc1], readSrcF32(src0, ins.Literal), asF32(vReg[vsrc1])); cok {
-				vcc = cVal
+				if isCmpX(op) {
+					execMask = m.Bin(b, dxil.BinAnd, execMask, cVal)
+					execStaticTrue = false
+				} else {
+					vcc = cVal
+				}
 				ok = true
 			}
 
@@ -1116,8 +1124,12 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			cF := applyF32Mod(asF32(cI), absMask&4 != 0, negMask&4 != 0)
 
 			switch {
-			case op < 0x100: // VOP3 v_cmp_*
+			case op < 0x100: // VOP3 v_cmp_* / v_cmpx_*
 				if cVal, cok := emitCmp(op, aI, bI, aF, bF); cok {
+					if isCmpX(op) {
+						execMask = m.Bin(b, dxil.BinAnd, execMask, cVal)
+						execStaticTrue = false
+					}
 					if vdst == 106 {
 						vcc = cVal
 					} else if vdst < 106 {
