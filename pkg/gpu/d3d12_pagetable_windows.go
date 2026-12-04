@@ -24,13 +24,14 @@ const (
 )
 
 type pageBufEntry struct {
-	pageKey  uint64 // guestVA >> 16
-	guestVA  uint64 // aligné 64 KiB (pageKey << 16)
-	poolOff  uint64
-	srvSlot  uint32
-	mapped   bool
-	priority bool
-	lastHash uint64
+	pageKey       uint64 // guestVA >> 16
+	guestVA       uint64 // aligné 64 KiB (pageKey << 16)
+	poolOff       uint64
+	srvSlot       uint32
+	mapped        bool
+	priority      bool
+	lastUsedFrame uint64
+	lastHash      uint64
 }
 
 var (
@@ -148,6 +149,7 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 	if h.PageTablePtr == 0 || h.PagePoolPtr == 0 || h.PageBufs == nil {
 		return
 	}
+	h.PageFrame++
 	// 1. Draine les plages enregistrées et les découpe en pages alignées de 64 KiB (0 collision sous-page !)
 	ptRegMu.Lock()
 	pending := ptPendingReg
@@ -165,6 +167,7 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 			if cur, ok := h.PageBufs[p]; ok {
 				if r.priority {
 					cur.priority = true
+					cur.lastUsedFrame = h.PageFrame
 				}
 				continue
 			}
@@ -177,13 +180,19 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 				if !r.priority {
 					break
 				}
-				// Éviction d'une ancienne page non prioritaire (écran de chargement) pour garantir que les
-				// buffers actifs de la scène 3D (RootSRV, Meshlets, CBV) soient TOUJOURS mappés !
+				// Éviction LRU : d'abord une page non prioritaire, sinon la plus ancienne page d'une trame précédente
+				// afin que les buffers RootSRV/Meshlet de la trame 3D courante soient TOUJOURS mappés !
 				var victim *pageBufEntry
 				for _, cand := range h.PageBufs {
 					if !cand.priority {
 						victim = cand
 						break
+					}
+					if cand.lastUsedFrame < h.PageFrame && (victim == nil || cand.lastUsedFrame < victim.lastUsedFrame) {
+						victim = cand
+						if cand.lastUsedFrame+60 < h.PageFrame {
+							break
+						}
 					}
 				}
 				if victim == nil {
@@ -194,20 +203,22 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 				}
 				delete(h.PageBufs, victim.pageKey)
 				ne := &pageBufEntry{
-					pageKey:  p,
-					guestVA:  p << 16,
-					poolOff:  victim.poolOff,
-					srvSlot:  victim.srvSlot,
-					priority: true,
+					pageKey:       p,
+					guestVA:       p << 16,
+					poolOff:       victim.poolOff,
+					srvSlot:       victim.srvSlot,
+					priority:      true,
+					lastUsedFrame: h.PageFrame,
 				}
 				h.PageBufs[p] = ne
 				h.PageUnmapped = append(h.PageUnmapped, ne)
 				continue
 			}
 			ne := &pageBufEntry{
-				pageKey:  p,
-				guestVA:  p << 16,
-				priority: r.priority,
+				pageKey:       p,
+				guestVA:       p << 16,
+				priority:      r.priority,
+				lastUsedFrame: h.PageFrame,
 			}
 			h.PageBufs[p] = ne
 			h.PageUnmapped = append(h.PageUnmapped, ne)
@@ -280,17 +291,24 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 	}
 
 	if len(h.PageUnmapped) > 0 {
-		rem := h.PageUnmapped[:0]
-		for i, e := range h.PageUnmapped {
-			if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 4*time.Millisecond {
-				rem = append(rem, h.PageUnmapped[i:]...)
-				break
-			}
-			if cur, ok := h.PageBufs[e.pageKey]; !ok || cur != e || e.mapped {
-				continue
-			}
-			if !mapOneEntry(e) {
-				rem = append(rem, e)
+		// Mappe d'abord les pages prioritaires (RootSRV/RootCBV/Meshlets actifs de la scène 3D) !
+		rem := make([]*pageBufEntry, 0, len(h.PageUnmapped))
+		for pass := 0; pass < 2; pass++ {
+			wantPrio := pass == 0
+			for _, e := range h.PageUnmapped {
+				if e.priority != wantPrio {
+					continue
+				}
+				if cur, ok := h.PageBufs[e.pageKey]; !ok || cur != e || e.mapped {
+					continue
+				}
+				if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 5*time.Millisecond {
+					rem = append(rem, e)
+					continue
+				}
+				if !mapOneEntry(e) {
+					rem = append(rem, e)
+				}
 			}
 		}
 		h.PageUnmapped = rem

@@ -18,7 +18,7 @@ const (
 	DefaultNullSRVSlot uint32 = 960000
 	FirstCacheSRVSlot  uint32 = 960001
 
-	bindlessBufCap uint64 = 256 << 20 // 256 MiB ring buffer UPLOAD pour CBV/Buffer SRV bindless (meshlets/VB/IB/lights)
+	bindlessBufCap uint64 = 512 << 20 // 512 MiB ring buffer UPLOAD persistant pour CBV/Buffer SRV bindless
 )
 
 type bindlessTableReq struct {
@@ -211,8 +211,8 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		if byteLen < 16 {
 			byteLen = 16
 		}
-		if byteLen > (4 << 20) {
-			byteLen = 4 << 20
+		if byteLen > (512 << 10) {
+			byteLen = 512 << 10
 		}
 		byteLen = (byteLen + 15) &^ 15
 		key := bindlessBufKey{va: guestVA, len: byteLen}

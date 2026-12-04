@@ -167,6 +167,7 @@ type HostD3D12 struct {
 	PagePoolOff        uint64
 	PageNextBlk        uint32
 	PageNextView       uint32
+	PageFrame          uint64
 	PageBufs           map[uint64]*pageBufEntry
 	PageUnmapped       []*pageBufEntry
 	pageTableLogged    bool
