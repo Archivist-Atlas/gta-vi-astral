@@ -39,6 +39,8 @@ type bindlessBufVal struct {
 
 var (
 	bindlessTouchMu       sync.Mutex
+	bindlessMainBase      uintptr
+	bindlessMainCount     uint32
 	bindlessTableMap      = make(map[uintptr]uint32, 4096)
 	bindlessPendingSet    = make(map[uint32]struct{}, 4096)
 	bindlessNextDynSlot   uint32 = 4096 // Slots 0..4095 = miroir direct du heap principal ; 4096..949999 = tables multi-heaps
@@ -53,23 +55,44 @@ func PendingBindlessCount() int {
 	return n
 }
 
-// AllocHostBindlessTable alloue un slot hôte 1:1 aligné par page de 64 KiB (2 048 descripteurs/page)
-// pour n'importe quelle table de descripteurs invitée : deux tables qui se chevauchent dans le même
-// ring heap partagent les MÊMES slots hôtes (zéro duplication 32x, zéro saturation du heap hôte !).
+// AllocHostBindlessTable alloue un slot hôte 1:1 contigu (pour le heap principal) ou aligné par page
+// de 64 KiB (2 048 descripteurs/page) pour n'importe quelle table de descripteurs invitée.
 // Retourne l'offset en octets (hostSlot << 5) à injecter dans UserData[udOff].
 func AllocHostBindlessTable(baseDesc uintptr, count uint32) uint32 {
 	if baseDesc < 0x10000 || count == 0 {
 		return 0
 	}
-	if count > 16 {
-		count = 16
+	if count > 256 {
+		count = 256
+	}
+	bindlessTouchMu.Lock()
+	var slot uint32
+	// Mapping 1:1 contigu si baseDesc appartient au grand DescriptorHeap shader-visible principal :
+	// garantit que tous les offsets élevés (ex: Table0 + 0xAC0 / + 0xB20) restent contigus sans coupure 64 KiB !
+	if bindlessMainBase != 0 && baseDesc >= bindlessMainBase {
+		relSlot := uint64(baseDesc-bindlessMainBase) >> 5
+		if relSlot < uint64(bindlessMainCount) && relSlot < uint64(BindlessMaxSlots) {
+			slot = uint32(relSlot)
+			if slot+count > BindlessMaxSlots {
+				count = BindlessMaxSlots - slot
+			}
+			if _, queued := bindlessPendingSet[slot]; !queued && len(bindlessPendingTables) < 32768 {
+				bindlessPendingSet[slot] = struct{}{}
+				bindlessPendingTables = append(bindlessPendingTables, bindlessTableReq{
+					baseDesc: baseDesc,
+					hostSlot: slot,
+					count:    count,
+				})
+			}
+			bindlessTouchMu.Unlock()
+			return slot << 5
+		}
 	}
 	pageVA := baseDesc &^ 0xFFFF
 	slotInPage := uint32((baseDesc & 0xFFFF) >> 5)
 	if slotInPage+count > 2048 {
 		count = 2048 - slotInPage
 	}
-	bindlessTouchMu.Lock()
 	pageBaseSlot, ok := bindlessTableMap[pageVA]
 	if !ok {
 		if bindlessNextDynSlot+2048 >= BindlessMaxSlots {
@@ -82,7 +105,7 @@ func AllocHostBindlessTable(baseDesc uintptr, count uint32) uint32 {
 		bindlessNextDynSlot += 2048
 		bindlessTableMap[pageVA] = pageBaseSlot
 	}
-	slot := pageBaseSlot + slotInPage
+	slot = pageBaseSlot + slotInPage
 	if _, queued := bindlessPendingSet[slot]; !queued && len(bindlessPendingTables) < 32768 {
 		bindlessPendingSet[slot] = struct{}{}
 		bindlessPendingTables = append(bindlessPendingTables, bindlessTableReq{
@@ -169,6 +192,12 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		}
 		h.bindlessValidBase = guestHeapBase
 		h.bindlessValidBytes = heapBytes
+		bindlessTouchMu.Lock()
+		if numDescs > bindlessMainCount {
+			bindlessMainBase = guestHeapBase
+			bindlessMainCount = numDescs
+		}
+		bindlessTouchMu.Unlock()
 	}
 
 	// Ne réinitialiser l'anneau UPLOAD bindless QUE lorsqu'il approche de sa capacité (64 MiB),
@@ -261,7 +290,7 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		var fmtID uint32 = 28
 		if rt, ok := h.RTCache[guestVA]; ok && rt != nil && rt.res != 0 {
 			res = rt.res
-			fmtID = 28
+			fmtID = 10 // DXGI_FORMAT_R16G16B16A16_FLOAT
 		} else if tx, ok := h.TexCache[guestVA]; ok && tx != nil && tx.res != 0 {
 			res = tx.res
 			fmtID = tx.format
@@ -297,7 +326,7 @@ type d3d12Tex2DUAVDesc struct {
 		}
 		rt.isUAV = true
 		uav := d3d12Tex2DUAVDesc{
-			Format:        28, // DXGI_FORMAT_R8G8B8A8_UNORM
+			Format:        10, // DXGI_FORMAT_R16G16B16A16_FLOAT
 			ViewDimension: 4,  // D3D12_UAV_DIMENSION_TEXTURE2D
 			MipSlice:      0,
 			PlaneSlice:    0,
@@ -483,7 +512,7 @@ type d3d12Tex2DUAVDesc struct {
 	// Parcours FIFO complet : grâce à h.BindlessBufCache persistant, les 1 300+ tables 3D
 	// (Mesh Shaders en début de trame + Compute + HUD) se miroient toutes en < 2 ms !
 	for _, tr := range pendingTables {
-		if dirtyCount >= maxUpdatesPerFrame || time.Since(tStart) > 15*time.Millisecond {
+		if dirtyCount >= maxUpdatesPerFrame || time.Since(tStart) > 30*time.Millisecond {
 			break
 		}
 		for s := uint32(0); s < tr.count && dirtyCount < maxUpdatesPerFrame; s++ {

@@ -1030,14 +1030,31 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				res, ok = m.Bin(b, dxil.BinXor, m.Bin(b, dxil.BinAnd, aI, bI), allOnes), true
 			case 0x1A, 0x1B: // s_nor_b32 / b64
 				res, ok = m.Bin(b, dxil.BinXor, m.Bin(b, dxil.BinOr, aI, bI), allOnes), true
-			case 0x22, 0x23: // s_xnor_b32 / b64
+			case 0x1C, 0x1D: // s_xnor_b32 / b64 (GFX10/RDNA2)
 				res, ok = m.Bin(b, dxil.BinXor, m.Bin(b, dxil.BinXor, aI, bI), allOnes), true
-			case 0x1C, 0x1D: // s_lshl_b32 / b64
+			case 0x1E, 0x1F: // s_lshl_b32 / b64 (GFX10/RDNA2)
 				res, ok = m.Bin(b, dxil.BinShl, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), true
-			case 0x1E, 0x1F: // s_lshr_b32 / b64
+			case 0x20, 0x21: // s_lshr_b32 / b64 (GFX10/RDNA2)
 				res, ok = m.Bin(b, dxil.BinLShr, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), true
-			case 0x20, 0x21: // s_ashr_i32 / i64
+			case 0x22, 0x23: // s_ashr_i32 / i64 (GFX10/RDNA2)
 				res, ok = m.Bin(b, dxil.BinAShr, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), true
+			case 0x24, 0x25: // s_bfm_b32 / b64 : ((1 << (a & 31)) - 1) << (b & 31)
+				wBits := m.Bin(b, dxil.BinAnd, aI, m.I32(31))
+				oBits := m.Bin(b, dxil.BinAnd, bI, m.I32(31))
+				mask := m.Bin(b, dxil.BinSub, m.Bin(b, dxil.BinShl, oneI32, wBits), oneI32)
+				res, ok = m.Bin(b, dxil.BinShl, mask, oBits), true
+			case 0x32: // s_pack_ll_b32_b16
+				lo := m.Bin(b, dxil.BinAnd, aI, m.I32(0xFFFF))
+				hi := m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAnd, bI, m.I32(0xFFFF)), m.I32(16))
+				res, ok = m.Bin(b, dxil.BinOr, lo, hi), true
+			case 0x33: // s_pack_lh_b32_b16
+				lo := m.Bin(b, dxil.BinAnd, aI, m.I32(0xFFFF))
+				hi := m.Bin(b, dxil.BinAnd, bI, m.I32(0xFFFF0000))
+				res, ok = m.Bin(b, dxil.BinOr, lo, hi), true
+			case 0x34: // s_pack_hh_b32_b16
+				lo := m.Bin(b, dxil.BinLShr, aI, m.I32(16))
+				hi := m.Bin(b, dxil.BinAnd, bI, m.I32(0xFFFF0000))
+				res, ok = m.Bin(b, dxil.BinOr, lo, hi), true
 			case 0x27, 0x28: // s_bfe_u32 / s_bfe_i32 (extrait width bits à offset : indispensable pour waveIdx & numPrims Mesh !)
 				offBits := m.Bin(b, dxil.BinAnd, bI, m.I32(31))
 				wBits := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, bI, m.I32(16)), m.I32(0x7F))
@@ -1077,7 +1094,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					scc = m.Cmp(b, dxil.PredULTI, res, aI)
 				case 0x01: // s_sub_u32 : SCC = borrow (bI > aI)
 					scc = m.Cmp(b, dxil.PredUGTI, bI, aI)
-				case 0x02, 0x03, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x27, 0x28:
+				case 0x02, 0x03, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x27, 0x28:
 					scc = m.Cmp(b, dxil.PredNE, res, zeroI32)
 				case 0x06, 0x07: // s_min_i32 / u32
 					scc = m.Cmp(b, dxil.PredEQ, res, aI)

@@ -458,10 +458,10 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 		(blend.SrcBlendAlpha >= 16 && blend.SrcBlendAlpha <= 19) ||
 		(blend.DestBlendAlpha >= 16 && blend.DestBlendAlpha <= 19))
 	numRTVs := uint32(4)
-	rtvFmts := [8]uint32{28, 28, 28, 28}
+	rtvFmts := [8]uint32{10, 10, 10, 10} // DXGI_FORMAT_R16G16B16A16_FLOAT (HDR + normales signées + G-Buffers)
 	if isDualSrc {
 		numRTVs = 1
-		rtvFmts = [8]uint32{28}
+		rtvFmts = [8]uint32{10}
 	}
 	psoDesc := d3d12GraphicsPSODesc{
 		RootSignature: h.ReplayRootSig,
@@ -530,7 +530,7 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 		}
 	}
 	if len(psBC) > 0 {
-		psoDesc.RTVFormats[0] = 28 // DXGI_FORMAT_R8G8B8A8_UNORM
+		psoDesc.RTVFormats[0] = 10 // DXGI_FORMAT_R16G16B16A16_FLOAT (cibles offscreen HDR homogènes)
 	}
 
 	var pso uintptr
@@ -772,7 +772,7 @@ func CreateHostMeshPSOFromDXIL(msBC, psBC []byte, blend *HostBlendState) (uintpt
 			}
 		}
 		psSub = d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}
-		rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{28, 28, 28, 28}, Num: 4}
+		rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{10, 10, 10, 10}, Num: 4}
 		dsvSub = subDSVFmt{Typ: 16, Fmt: 0}
 		dsSub = d3d12DepthStencilDesc{DepthEnable: 0, DepthWriteMask: 0, DepthFunc: 8}
 	} else {
@@ -1019,6 +1019,53 @@ float4 PSMain(VSOut i) : SV_Target {
 `
 	if yuvPSO, yerr := h.CompileGraphicsPSO(yuvHLSL, "VSMain", yuvHLSL, "PSMain", nil); yerr == nil && yuvPSO != 0 {
 		h.YUVPSO = yuvPSO
+	}
+	// PSO de blit final HDR (R16G16B16A16_FLOAT -> SwapChain R8G8B8A8_UNORM)
+	blitHDRHLSL := `
+Texture2D<float4> TexHDR : register(t0);
+SamplerState Samp0 : register(s0);
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+VSOut VSMain(uint id : SV_VertexID) {
+    VSOut o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+float4 PSMain(VSOut i) : SV_Target {
+    float4 c = TexHDR.Sample(Samp0, i.uv);
+    return float4(saturate(c.rgb), 1.0);
+}
+`
+	if vsB, errV := CompileHLSL(blitHDRHLSL, "VSMain", "vs_5_0"); errV == nil {
+		if psB, errP := CompileHLSL(blitHDRHLSL, "PSMain", "ps_5_0"); errP == nil {
+			bDesc := d3d12GraphicsPSODesc{
+				RootSignature: h.ReplayRootSig,
+				VS:            d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&vsB[0])), Len: uintptr(len(vsB))},
+				PS:            d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psB[0])), Len: uintptr(len(psB))},
+				SampleMask:    0xFFFFFFFF,
+				RasterizerState: d3d12RasterizerDesc{
+					FillMode: 3, CullMode: 1, DepthClipEnable: 1,
+				},
+				DepthStencilState:     d3d12DepthStencilDesc{DepthEnable: 0, DepthWriteMask: 0, DepthFunc: 8},
+				PrimitiveTopologyType: 3,
+				NumRenderTargets:      1,
+				RTVFormats:            [8]uint32{28}, // SwapChain R8G8B8A8_UNORM
+				SampleDesc:            d3d12SampleDesc{Count: 1, Quality: 0},
+			}
+			bDesc.BlendState.RenderTarget[0] = d3d12RenderTargetBlendDesc{
+				BlendEnable: 0, SrcBlend: 2, DestBlend: 1, BlendOp: 1, SrcBlendAlpha: 2, DestBlendAlpha: 1, BlendOpAlpha: 1, RenderTargetWriteMask: 0x0F,
+			}
+			var blitPSO uintptr
+			psoCreateMu.Lock()
+			hrB := comCall(h.Device, 10, uintptr(unsafe.Pointer(&bDesc)), uintptr(unsafe.Pointer(&guidID3D12PipelineState[0])), uintptr(unsafe.Pointer(&blitPSO)))
+			psoCreateMu.Unlock()
+			runtime.KeepAlive(vsB)
+			runtime.KeepAlive(psB)
+			runtime.KeepAlive(&bDesc)
+			if int32(hrB) >= 0 && blitPSO != 0 {
+				h.BlitHDRToBBPSO = blitPSO
+			}
+		}
 	}
 	// Buffers dynamiques persistants UPLOAD pour VB (32 MiB), IB (16 MiB), CB (16 MiB = 1024x16 KiB) et Staging Texture (32 MiB)
 	h.UploadVB, h.UploadVBPtr, h.UploadVBGPU = h.createUploadBuffer(32 << 20)
@@ -1284,9 +1331,9 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
 		Height:           h.Height,
 		DepthOrArraySize: 1,
 		MipLevels:        1,
-		Format:           28, // DXGI_FORMAT_R8G8B8A8_UNORM
+		Format:           10, // DXGI_FORMAT_R16G16B16A16_FLOAT (HDR + G-Buffers signés + précision linéaire)
 		SampleCount:      1,
-		Layout:           0,   // UNKNOWN
+		Layout:           0,         // UNKNOWN
 		Flags:            0x1 | 0x4, // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS
 	}
 	var res uintptr
@@ -1310,7 +1357,7 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
 	srvCPU := h.SRVCPUStart + uintptr(srvSlot)*h.SRVStride
 	srvGPU := h.SRVGPUStart + uintptr(srvSlot)*h.SRVStride
 	srvDesc := d3d12SRVDesc{
-		Format:                  28,
+		Format:                  10, // DXGI_FORMAT_R16G16B16A16_FLOAT
 		ViewDimension:           4,      // TEXTURE2D
 		Shader4ComponentMapping: 0x1688, // DEFAULT
 		MipLevels:               1,

@@ -30,18 +30,43 @@ type pageBufEntry struct {
 	srvSlot       uint32
 	mapped        bool
 	priority      bool
+	failCount     uint8
 	lastUsedFrame uint64
 	lastHash      uint64
 }
 
+type ptRegItem struct {
+	va       uint64
+	size     uint64
+	priority bool
+}
+
 var (
-	ptRegMu      sync.Mutex
-	ptPendingReg []struct {
-		va       uint64
-		size     uint64
-		priority bool
-	}
+	procReadProcessMem = modK32Host.NewProc("ReadProcessMemory")
+	ptRegMu            sync.Mutex
+	ptPendingReg       []ptRegItem
+	ptPendingPrio      []ptRegItem
 )
+
+// safeReadGuestPage copie de manière sûre jusqu'à len(dst) octets depuis guestVA via ReadProcessMemory
+// sur le processus courant, évitant toute Access Violation (0xc0000005) si un thread du jeu libère la page.
+func safeReadGuestPage(guestVA uint64, dst []byte) uint64 {
+	var nRead uintptr
+	r, _, _ := procReadProcessMem.Call(
+		^uintptr(0), // GetCurrentProcess()
+		uintptr(guestVA),
+		uintptr(unsafe.Pointer(&dst[0])),
+		uintptr(len(dst)),
+		uintptr(unsafe.Pointer(&nRead)),
+	)
+	if r != 0 && nRead > 0 {
+		return uint64(nRead)
+	}
+	if nRead > 0 {
+		return uint64(nRead)
+	}
+	return 0
+}
 
 // RegisterHostGPUBuffer enregistre les pages 64 KiB d'un buffer GPU invité (allocation arrière-plan).
 func RegisterHostGPUBuffer(guestVA, size uint64) {
@@ -50,11 +75,7 @@ func RegisterHostGPUBuffer(guestVA, size uint64) {
 	}
 	ptRegMu.Lock()
 	if len(ptPendingReg) < 16384 {
-		ptPendingReg = append(ptPendingReg, struct {
-			va       uint64
-			size     uint64
-			priority bool
-		}{va: guestVA, size: size})
+		ptPendingReg = append(ptPendingReg, ptRegItem{va: guestVA, size: size})
 	}
 	ptRegMu.Unlock()
 }
@@ -66,12 +87,8 @@ func RegisterHostGPUBufferPriority(guestVA, size uint64) {
 		return
 	}
 	ptRegMu.Lock()
-	if len(ptPendingReg) < 16384 {
-		ptPendingReg = append(ptPendingReg, struct {
-			va       uint64
-			size     uint64
-			priority bool
-		}{va: guestVA, size: size, priority: true})
+	if len(ptPendingPrio) < 32768 {
+		ptPendingPrio = append(ptPendingPrio, ptRegItem{va: guestVA, size: size, priority: true})
 	}
 	ptRegMu.Unlock()
 }
@@ -150,11 +167,17 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 		return
 	}
 	h.PageFrame++
-	// 1. Draine les plages enregistrées et les découpe en pages alignées de 64 KiB (0 collision sous-page !)
+	// 1. Draine les plages enregistrées (prioritaires en premier !) et les découpe en pages alignées de 64 KiB
 	ptRegMu.Lock()
-	pending := ptPendingReg
+	pendingPrio := ptPendingPrio
+	ptPendingPrio = nil
+	pendingBg := ptPendingReg
 	ptPendingReg = nil
 	ptRegMu.Unlock()
+
+	pending := make([]ptRegItem, 0, len(pendingPrio)+len(pendingBg))
+	pending = append(pending, pendingPrio...)
+	pending = append(pending, pendingBg...)
 
 	for _, r := range pending {
 		sz := r.size
@@ -168,6 +191,10 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 				if r.priority {
 					cur.priority = true
 					cur.lastUsedFrame = h.PageFrame
+					if !cur.mapped && cur.failCount > 0 {
+						cur.failCount = 0
+						h.PageUnmapped = append(h.PageUnmapped, cur)
+					}
 				}
 				continue
 			}
@@ -199,7 +226,7 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 					break
 				}
 				if victim.mapped {
-					h.mapSinglePageLocked(victim.pageKey, 0)
+					h.mapSinglePageLocked(victim.pageKey, DefaultNullSRVSlot)
 				}
 				delete(h.PageBufs, victim.pageKey)
 				ne := &pageBufEntry{
@@ -226,10 +253,12 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 	}
 
 	poolSlice := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.PagePoolPtr))), pagePoolBufBytes)
+	var pageTmp [pageTablePageSize]byte
 	tStart := time.Now()
 	var copiedBytes uint64
 	var newMapped, refreshed uint32
 	const maxBytesPerFrame uint64 = 8 << 20
+	const maxPrioBytesPerFrame uint64 = 32 << 20
 
 	// 2. Mappe EN PRIORITÉ toutes les nouvelles pages non mappées (h.PageUnmapped) avant de rafraîchir les anciennes,
 	// afin que les buffers RootSRV/Meshlet de la scène 3D soient visibles dès la trame 1 !
@@ -240,20 +269,9 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 		if e.srvSlot == 0 && h.PageNextView >= PageTableMaxViews {
 			return false
 		}
-		copyLen := pageTablePageSize
-		if !isReadable(uintptr(e.guestVA), pageTablePageSize) {
-			validLen := uint64(0)
-			for off := uint64(0); off < pageTablePageSize; off += 4096 {
-				if isReadable(uintptr(e.guestVA+off), 4096) {
-					validLen = off + 4096
-				} else if validLen > 0 {
-					break
-				}
-			}
-			if validLen == 0 {
-				return false
-			}
-			copyLen = validLen
+		copyLen := safeReadGuestPage(e.guestVA, pageTmp[:])
+		if copyLen == 0 {
+			return false
 		}
 		off := e.poolOff
 		srvSlot := e.srvSlot
@@ -267,8 +285,7 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 		if copyLen < pageTablePageSize {
 			clear(dst[copyLen:])
 		}
-		src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&e.guestVA))), copyLen)
-		copy(dst[:copyLen], src)
+		copy(dst[:copyLen], pageTmp[:copyLen])
 
 		e.poolOff = off
 		e.srvSlot = srvSlot
@@ -291,47 +308,76 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 	}
 
 	if len(h.PageUnmapped) > 0 {
-		// Mappe d'abord les pages prioritaires (RootSRV/RootCBV/Meshlets actifs de la scène 3D) !
+		// Mappe d'abord les pages prioritaires de la trame courante (ordre inverse = plus récentes en premier !),
+		// puis les autres pages prioritaires, puis l'arrière-plan. Abandonne les pages illisibles après 2 échecs
+		// pour ne jamais bloquer la file avec des VirtualQuery inutiles.
 		rem := make([]*pageBufEntry, 0, len(h.PageUnmapped))
 		for pass := 0; pass < 2; pass++ {
 			wantPrio := pass == 0
-			for _, e := range h.PageUnmapped {
+			budgetBytes := maxBytesPerFrame
+			budgetTime := 5 * time.Millisecond
+			if wantPrio {
+				budgetBytes = maxPrioBytesPerFrame
+				budgetTime = 25 * time.Millisecond
+			}
+			for i := len(h.PageUnmapped) - 1; i >= 0; i-- {
+				e := h.PageUnmapped[i]
 				if e.priority != wantPrio {
 					continue
 				}
 				if cur, ok := h.PageBufs[e.pageKey]; !ok || cur != e || e.mapped {
 					continue
 				}
-				if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 5*time.Millisecond {
+				if copiedBytes >= budgetBytes || time.Since(tStart) > budgetTime {
 					rem = append(rem, e)
 					continue
 				}
 				if !mapOneEntry(e) {
-					rem = append(rem, e)
+					e.failCount++
+					if e.failCount < 2 {
+						rem = append(rem, e)
+					}
 				}
 			}
 		}
 		h.PageUnmapped = rem
 	}
 
-	// 3. Rafraîchit les pages prioritaires déjà mappées (constantes caméra, instances, CBV ring buffer)
-	for _, e := range h.PageBufs {
-		if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 5*time.Millisecond {
-			break
+	// 3. Rafraîchit EN PRIORITÉ les pages actives de la trame courante (constantes caméra, instances, CBV ring buffer)
+	for pass := 0; pass < 2; pass++ {
+		wantActive := pass == 0
+		budgetBytes := maxBytesPerFrame
+		budgetTime := 5 * time.Millisecond
+		if wantActive {
+			budgetBytes = maxPrioBytesPerFrame
+			budgetTime = 15 * time.Millisecond
 		}
-		if !e.mapped {
-			continue
-		}
-		if !isReadable(uintptr(e.guestVA), pageTablePageSize) {
-			continue
-		}
-		src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&e.guestVA))), pageTablePageSize)
-		hv := fastBufSampleHash(src)
-		if hv != e.lastHash {
-			copy(poolSlice[e.poolOff:e.poolOff+pageTablePageSize], src)
-			e.lastHash = hv
-			copiedBytes += pageTablePageSize
-			refreshed++
+		for _, e := range h.PageBufs {
+			if copiedBytes >= budgetBytes || time.Since(tStart) > budgetTime {
+				break
+			}
+			if !e.mapped {
+				continue
+			}
+			isActive := e.priority && e.lastUsedFrame+2 >= h.PageFrame
+			if isActive != wantActive {
+				continue
+			}
+			nRead := safeReadGuestPage(e.guestVA, pageTmp[:])
+			if nRead == 0 {
+				continue
+			}
+			hv := fastBufSampleHash(pageTmp[:nRead])
+			if hv != e.lastHash {
+				dst := poolSlice[e.poolOff : e.poolOff+pageTablePageSize]
+				if nRead < pageTablePageSize {
+					clear(dst[nRead:])
+				}
+				copy(dst[:nRead], pageTmp[:nRead])
+				e.lastHash = hv
+				copiedBytes += nRead
+				refreshed++
+			}
 		}
 	}
 

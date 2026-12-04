@@ -2211,7 +2211,7 @@ func newD3D12XDevice() uintptr {
 			// Propage l'offset en octets dans le heap bindless vers UserData[rootIdx] pour les shaders DXIL SM 6.6
 			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
 			if udOff < 16 {
-				ls.gfxUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, 32)
+				ls.gfxUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, 256)
 			}
 			foundSRV := false
 			for s := uintptr(0); s < maxSlots; s++ {
@@ -2301,7 +2301,7 @@ func newD3D12XDevice() uintptr {
 				ls.gfxUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
 			}
 			st.mu.Unlock()
-			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 262144)
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 65536)
 		}
 		if gpuTrace && c <= 8 {
 			slog.Info("GPU_TRACE SetGraphicsRootSRV", "n", c, "rootIdx", uint32(rootIdx), "gpuVA", fmt.Sprintf("0x%X", gpuVA))
@@ -2561,7 +2561,7 @@ func newD3D12XDevice() uintptr {
 			ls := st.getListStateLocked(this)
 			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
 			if udOff < 16 {
-				ls.csUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, 32)
+				ls.csUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, 256)
 			}
 			for s := uintptr(0); s < 8; s++ {
 				slotPtr := baseDesc + s*32
@@ -2611,12 +2611,13 @@ func newD3D12XDevice() uintptr {
 				ls.csUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
 			}
 			st.mu.Unlock()
-			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 262144)
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 65536)
 		}
 		return 0
 	})
 	var indirectDrawOnce atomic.Bool
 	var indirectMeshOnce atomic.Bool
+	var meshDumpOnce atomic.Bool
 	var indirectSkipLogs atomic.Int32
 	cbListExecuteIndirect := syscall.NewCallback(func(this, sig, maxCount, argBuf, argOff, countBuf, countOff uintptr) uintptr {
 		t0 := time.Now()
@@ -2788,6 +2789,23 @@ func newD3D12XDevice() uintptr {
 							}
 						}
 						st.listDraws[this] = append(st.listDraws[this], pass)
+						if os.Getenv("ASTRAL_3D_SCREENSHOT") == "1" && ls.rtvVA != 0 && ls.meshGuestPSO != nil && ls.meshGuestPSO.hasPS && meshDumpOnce.CompareAndSwap(false, true) {
+							msRaw := st.dxbcBlobs[ls.meshGuestPSO.msHash]
+							psRaw := st.dxbcBlobs[ls.meshGuestPSO.psHash]
+							if len(msRaw) > 0 {
+								_ = os.WriteFile(os.TempDir()+"\\astral_first_ms.dxbc", msRaw, 0o644)
+							}
+							if len(psRaw) > 0 {
+								_ = os.WriteFile(os.TempDir()+"\\astral_first_ps.dxbc", psRaw, 0o644)
+							}
+							slog.Info("ASTRAL_FIRST_MESH_DUMP",
+								"gx", gx, "gy", gy, "gz", gz,
+								"tgt", fmt.Sprintf("0x%X", ls.rtvVA),
+								"msLen", len(msRaw), "psLen", len(psRaw),
+								"ud", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
+									ls.gfxUserData[0], ls.gfxUserData[1], ls.gfxUserData[2], ls.gfxUserData[3],
+									ls.gfxUserData[4], ls.gfxUserData[5], ls.gfxUserData[6], ls.gfxUserData[7]))
+						}
 					}
 					st.mu.Unlock()
 					if indirectMeshOnce.CompareAndSwap(false, true) {
