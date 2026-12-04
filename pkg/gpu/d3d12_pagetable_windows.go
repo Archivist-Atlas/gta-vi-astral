@@ -218,7 +218,7 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 	tStart := time.Now()
 	var copiedBytes uint64
 	var newMapped, refreshed uint32
-	const maxBytesPerFrame uint64 = 16 << 20
+	const maxBytesPerFrame uint64 = 8 << 20
 
 	// 2. Mappe EN PRIORITÉ toutes les nouvelles pages non mappées (h.PageUnmapped) avant de rafraîchir les anciennes,
 	// afin que les buffers RootSRV/Meshlet de la scène 3D soient visibles dès la trame 1 !
@@ -282,7 +282,7 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 	if len(h.PageUnmapped) > 0 {
 		rem := h.PageUnmapped[:0]
 		for i, e := range h.PageUnmapped {
-			if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 8*time.Millisecond {
+			if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 4*time.Millisecond {
 				rem = append(rem, h.PageUnmapped[i:]...)
 				break
 			}
@@ -298,7 +298,7 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 
 	// 3. Rafraîchit les pages prioritaires déjà mappées (constantes caméra, instances, CBV ring buffer)
 	for _, e := range h.PageBufs {
-		if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 10*time.Millisecond {
+		if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 5*time.Millisecond {
 			break
 		}
 		if !e.mapped {

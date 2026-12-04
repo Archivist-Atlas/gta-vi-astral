@@ -408,6 +408,28 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				}
 			}
 		}
+		// Pré-charge SV_Position (pixel x, y, z, 1/w) dans les VGPRs d'entrée du Pixel Shader
+		// selon SPI_PS_INPUT_ADDR : v0..v3 si pas de barycentriques (passes plein écran Deferred/Bloom/Tonemap),
+		// ou v2..v5 après (i, j) si le shader utilise VINTRP.
+		hasVintrp := false
+		for _, ins := range insts {
+			if ins.Encoding == EncVINTRP {
+				hasVintrp = true
+				break
+			}
+		}
+		for sigID, el := range sh.Inputs {
+			if el.Kind == 3 { // SV_Position
+				baseV := uint32(0)
+				if hasVintrp {
+					baseV = 2
+				}
+				for col := uint8(0); col < el.Cols && baseV+uint32(col) < 256; col++ {
+					vReg[baseV+uint32(col)] = asI32(sh.LoadInputF32(b, uint32(sigID), zeroI32, col))
+				}
+				break
+			}
+		}
 	} else if stg == dxil.StageCS {
 		// ABI matériel RDNA2 Compute : UserData mappé via prog.Layout (ex. slot=0 -> firstUD=4 -> s4),
 		// puis GroupID.x/y/z placés juste après userSGPRs selon COMPUTE_PGM_RSRC2.
@@ -669,7 +691,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			res = m.Bin(b, dxil.BinSub, aI, bI)
 		case 0x27, 0x2A: // v_subrev_nc_u32 / v_subrev_co_ci_u32
 			res = m.Bin(b, dxil.BinSub, bI, aI)
-		case 0x2B: // v_fmac_f32
+		case 0x1F, 0x2B: // v_mac_f32 / v_fmac_f32
 			res, isFloat = sh.FMA(b, aF, bF, asF32(vReg[vdst])), true
 		case 0x32: // v_add_f16 (approximé en f32)
 			res = f32ToF16(m.Bin(b, dxil.BinAdd, f16ToF32(aI), f16ToF32(bI)))
@@ -765,12 +787,12 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	}
 
 	isCmpX := func(op uint32) bool {
-		return (op >= 0x20 && op < 0x40) || (op >= 0x90 && op < 0xA0) || (op >= 0xD0 && op < 0xE0)
+		return (op >= 0x10 && op < 0x20) || (op >= 0x30 && op < 0x40) || (op >= 0x90 && op < 0xA0) || (op >= 0xD0 && op < 0xE0)
 	}
 	emitCmp := func(op uint32, aI, bI, aF, bF dxil.V) (dxil.V, bool) {
 		low := op & 0x0F
 		switch {
-		case (op >= 0x10 && op < 0x20) || (op >= 0x30 && op < 0x40): // v_cmp_*_f32 / v_cmpx_*_f32
+		case op < 0x40: // v_cmp_*_f32 (0x00..0x0F), v_cmpx_*_f32 (0x10..0x1F), f64 (0x20..0x3F)
 			preds := [16]uint8{
 				dxil.PredFalse, dxil.PredOLT, dxil.PredOEQ, dxil.PredOLE,
 				dxil.PredOGT, dxil.PredUNE, dxil.PredOGE, dxil.PredORD,
@@ -1023,11 +1045,23 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				mask := m.Select(b, m.Cmp(b, dxil.PredUGEI, wBits, m.I32(32)), allOnes,
 					m.Bin(b, dxil.BinSub, m.Bin(b, dxil.BinShl, oneI32, wClamped), oneI32))
 				res, ok = m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, aI, offBits), mask), true
-			case 0x2C: // s_mul_i32
+			case 0x26, 0x2C: // s_mul_i32 (GFX10 = 0x26, GCN = 0x2C)
 				res, ok = m.Bin(b, dxil.BinMul, aI, bI), true
 			case 0x2E, 0x2F, 0x30, 0x31: // s_lshl1..4_add_u32
 				shAmt := op - 0x2E + 1
 				res, ok = m.Bin(b, dxil.BinAdd, m.Bin(b, dxil.BinShl, aI, m.I32(shAmt)), bI), true
+			case 0x35: // s_mul_hi_u32
+				sh.Flags |= dxil.FlagInt64
+				a64 := m.Cast(b, dxil.CastZExt, aI, sh.T.I64)
+				b64 := m.Cast(b, dxil.CastZExt, bI, sh.T.I64)
+				prod := m.Bin(b, dxil.BinMul, a64, b64)
+				res, ok = m.Cast(b, dxil.CastTrunc, m.Bin(b, dxil.BinLShr, prod, m.IntConst(sh.T.I64, 32)), sh.T.I32), true
+			case 0x36: // s_mul_hi_i32
+				sh.Flags |= dxil.FlagInt64
+				a64 := m.Cast(b, dxil.CastSExt, aI, sh.T.I64)
+				b64 := m.Cast(b, dxil.CastSExt, bI, sh.T.I64)
+				prod := m.Bin(b, dxil.BinMul, a64, b64)
+				res, ok = m.Cast(b, dxil.CastTrunc, m.Bin(b, dxil.BinLShr, prod, m.IntConst(sh.T.I64, 32)), sh.T.I32), true
 			}
 			if ok {
 				if sdst == 126 {
@@ -1153,7 +1187,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				ok = emitVOP2(op-0x100, vdst, aI, bI, aF, bF, clamp)
 			case op >= 0x180 && op < 0x200:
 				ok = emitVOP1(op-0x180, vdst, aI, aF, clamp)
-			case op == 0x141 || op == 0x16B: // v_mad_f32 / v_fma_f32
+			case op == 0x140 || op == 0x141 || op == 0x14B || op == 0x16B: // v_mad_legacy_f32 / v_mad_f32 / v_fma_f32 (GFX10 = 0x14B !)
 				res := sh.FMA(b, aF, bF, cF)
 				if clamp {
 					res = sh.UnaryF32(b, 7, res)
@@ -1247,21 +1281,37 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			case op == 0x319: // v_subrev_co_u32
 				writeV(vdst, m.Bin(b, dxil.BinSub, bI, aI))
 				ok = true
-			case op == 0x351: // v_min3_f32
+			case op == 0x151 || op == 0x351: // v_min3_f32 (GFX10 = 0x151)
 				res := sh.BinaryF32(b, 36, sh.BinaryF32(b, 36, aF, bF), cF)
 				if clamp {
 					res = sh.UnaryF32(b, 7, res)
 				}
 				writeV(vdst, asI32(res))
 				ok = true
-			case op == 0x354: // v_max3_f32
+			case op == 0x152: // v_min3_i32
+				m1 := m.Select(b, m.Cmp(b, dxil.PredSLT, aI, bI), aI, bI)
+				writeV(vdst, m.Select(b, m.Cmp(b, dxil.PredSLT, m1, cI), m1, cI))
+				ok = true
+			case op == 0x153: // v_min3_u32
+				m1 := m.Select(b, m.Cmp(b, dxil.PredULTI, aI, bI), aI, bI)
+				writeV(vdst, m.Select(b, m.Cmp(b, dxil.PredULTI, m1, cI), m1, cI))
+				ok = true
+			case op == 0x154 || op == 0x354: // v_max3_f32 (GFX10 = 0x154)
 				res := sh.BinaryF32(b, 35, sh.BinaryF32(b, 35, aF, bF), cF)
 				if clamp {
 					res = sh.UnaryF32(b, 7, res)
 				}
 				writeV(vdst, asI32(res))
 				ok = true
-			case op == 0x357: // v_med3_f32
+			case op == 0x155: // v_max3_i32
+				m1 := m.Select(b, m.Cmp(b, dxil.PredSGT, aI, bI), aI, bI)
+				writeV(vdst, m.Select(b, m.Cmp(b, dxil.PredSGT, m1, cI), m1, cI))
+				ok = true
+			case op == 0x156: // v_max3_u32
+				m1 := m.Select(b, m.Cmp(b, dxil.PredUGTI, aI, bI), aI, bI)
+				writeV(vdst, m.Select(b, m.Cmp(b, dxil.PredUGTI, m1, cI), m1, cI))
+				ok = true
+			case op == 0x157 || op == 0x357: // v_med3_f32 (GFX10 = 0x157)
 				mn := sh.BinaryF32(b, 36, aF, bF)
 				mx := sh.BinaryF32(b, 35, aF, bF)
 				res := sh.BinaryF32(b, 35, mn, sh.BinaryF32(b, 36, mx, cF))
@@ -1618,10 +1668,24 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			vdst := (ins.Word0 >> 18) & 0xFF
 			attr := (ins.Word0 >> 10) & 0x3F
 			ch := uint8((ins.Word0 >> 8) & 0x3)
-			if stg == dxil.StagePS && int(attr) < len(sh.Inputs) {
-				el := sh.Inputs[attr]
-				if ch < el.Cols {
-					writeV(vdst, asI32(sh.LoadInputF32(b, attr, zeroI32, ch)))
+			if stg == dxil.StagePS {
+				// En RDNA2, VINTRP attr=0 désigne le premier attribut interpolé (hors SV_Position / Kind==3).
+				nonPosIdx := uint32(0)
+				for sigID, el := range sh.Inputs {
+					if el.Kind == 3 {
+						continue
+					}
+					if nonPosIdx == attr {
+						if ch < el.Cols {
+							if el.Comp != 9 {
+								writeV(vdst, sh.LoadInputI32(b, uint32(sigID), zeroI32, ch))
+							} else {
+								writeV(vdst, asI32(sh.LoadInputF32(b, uint32(sigID), zeroI32, ch)))
+							}
+						}
+						break
+					}
+					nonPosIdx++
 				}
 			}
 			ok = true

@@ -96,57 +96,57 @@ var (
 // une SwapChain DXGI3 double-buffering, un heap RTV, une command list de présentation
 // et un fence de synchronisation CPU/GPU.
 type HostD3D12 struct {
-	mu           sync.Mutex
-	Device       uintptr
-	Device2      uintptr
-	Queue        uintptr
-	Factory      uintptr
-	SwapChain    uintptr
-	SwapChain3   uintptr
-	HWND         uintptr
-	Width        uint32
-	Height       uint32
-	RTVHeap      uintptr
-	RTVStart     uintptr
-	RTVStride    uintptr
-	DSVHeap      uintptr
-	DSVCPU       uintptr
-	DepthTex     uintptr
-	BackBuffers  [2]uintptr
-	CmdAlloc     uintptr
-	CmdList      uintptr
-	CmdList6     uintptr
-	Fence        uintptr
-	FenceEvent   uintptr
-	FenceValue   uint64
-	UploadBuf     uintptr
-	UploadPtr     uintptr
-	UploadPitch   uint32
-	UploadVB      uintptr
-	UploadVBPtr   uintptr
-	UploadVBGPU   uint64
-	UploadIB      uintptr
-	UploadIBPtr   uintptr
-	UploadIBGPU   uint64
-	UploadCB      uintptr
-	UploadCBPtr   uintptr
-	UploadCBGPU   uint64
-	UploadTex      uintptr
-	UploadTexPtr   uintptr
-	texUploadOff   uint64
-	ReplayRootSig     uintptr
-	ReplayPSO         uintptr
-	YUVPSO            uintptr
-	GammaCompositePSO uintptr
-	ComputeRootSig uintptr
-	ComputeUAVBuf  uintptr
-	ComputeUAVGPU  uint64
-	SRVHeap           uintptr
-	SRVCPUStart       uintptr
-	SRVGPUStart       uintptr
-	NullSRVGPU        uintptr
-	SRVStride         uintptr
-	SamplerHeap       uintptr
+	mu                 sync.Mutex
+	Device             uintptr
+	Device2            uintptr
+	Queue              uintptr
+	Factory            uintptr
+	SwapChain          uintptr
+	SwapChain3         uintptr
+	HWND               uintptr
+	Width              uint32
+	Height             uint32
+	RTVHeap            uintptr
+	RTVStart           uintptr
+	RTVStride          uintptr
+	DSVHeap            uintptr
+	DSVCPU             uintptr
+	DepthTex           uintptr
+	BackBuffers        [2]uintptr
+	CmdAlloc           uintptr
+	CmdList            uintptr
+	CmdList6           uintptr
+	Fence              uintptr
+	FenceEvent         uintptr
+	FenceValue         uint64
+	UploadBuf          uintptr
+	UploadPtr          uintptr
+	UploadPitch        uint32
+	UploadVB           uintptr
+	UploadVBPtr        uintptr
+	UploadVBGPU        uint64
+	UploadIB           uintptr
+	UploadIBPtr        uintptr
+	UploadIBGPU        uint64
+	UploadCB           uintptr
+	UploadCBPtr        uintptr
+	UploadCBGPU        uint64
+	UploadTex          uintptr
+	UploadTexPtr       uintptr
+	texUploadOff       uint64
+	ReplayRootSig      uintptr
+	ReplayPSO          uintptr
+	YUVPSO             uintptr
+	GammaCompositePSO  uintptr
+	ComputeRootSig     uintptr
+	ComputeUAVBuf      uintptr
+	ComputeUAVGPU      uint64
+	SRVHeap            uintptr
+	SRVCPUStart        uintptr
+	SRVGPUStart        uintptr
+	NullSRVGPU         uintptr
+	SRVStride          uintptr
+	SamplerHeap        uintptr
 	BindlessBuf        uintptr
 	BindlessBufPtr     uintptr
 	BindlessBufGPU     uint64
@@ -154,7 +154,9 @@ type HostD3D12 struct {
 	bindlessValidBase  uintptr
 	bindlessValidBytes uint64
 	BindlessHashes     []uint64
+	BindlessBufCache   map[bindlessBufKey]bindlessBufVal
 	bindlessLogged     bool
+	bindless3DLogged   bool
 	tableSampleLogged  bool
 	PageTableBuf       uintptr
 	PageTablePtr       uintptr
@@ -168,32 +170,32 @@ type HostD3D12 struct {
 	PageBufs           map[uint64]*pageBufEntry
 	PageUnmapped       []*pageBufEntry
 	pageTableLogged    bool
-	NextSRVSlot       uint32
-	NextRTVSlot     uint32
-	TexCache        map[uint64]*hostTexEntry
-	RTCache         map[uint64]*hostRTEntry
-	PresentVAs      map[uint64]bool
-	ReadbackBuf     uintptr
-	ReadbackPtr     uintptr
-	ReadbackPitch   uint32
-	introFrameCount uint32
-	scene3DCount    uint32
-	live3DCount      uint32
-	world3DCount     uint32
-	lastSnap3D       uint32
-	pending3DSnap    bool
-	pending3DIsLive  bool
-	pending3DIsWorld bool
-	introReached    bool
-	introLogged     bool
-	yuvFrameCount   uint32
-	lastYUVTargetVA uint64
-	framesSinceYUV  uint32
-	lastPresentAt   time.Time
-	splashBuf       []byte
-	splashFrame     uint64
-	splashPct       float32
-	Ready           bool
+	NextSRVSlot        uint32
+	NextRTVSlot        uint32
+	TexCache           map[uint64]*hostTexEntry
+	RTCache            map[uint64]*hostRTEntry
+	PresentVAs         map[uint64]bool
+	ReadbackBuf        uintptr
+	ReadbackPtr        uintptr
+	ReadbackPitch      uint32
+	introFrameCount    uint32
+	scene3DCount       uint32
+	live3DCount        uint32
+	world3DCount       uint32
+	lastSnap3D         uint32
+	pending3DSnap      bool
+	pending3DIsLive    bool
+	pending3DIsWorld   bool
+	introReached       bool
+	introLogged        bool
+	yuvFrameCount      uint32
+	lastYUVTargetVA    uint64
+	framesSinceYUV     uint32
+	lastPresentAt      time.Time
+	splashBuf          []byte
+	splashFrame        uint64
+	splashPct          float32
+	Ready              bool
 }
 
 var (
@@ -249,16 +251,16 @@ type d3d12ResourceBarrier struct {
 }
 
 type d3d12TextureCopyLocation struct {
-	Resource  uintptr
-	Type      uint32
-	_pad0     uint32
-	Offset    uint64 // SubresourceIndex (Type=0) ou Footprint.Offset (Type=1)
-	Format    uint32
-	Width     uint32
-	Height    uint32
-	Depth     uint32
-	RowPitch  uint32
-	_pad1     uint32
+	Resource uintptr
+	Type     uint32
+	_pad0    uint32
+	Offset   uint64 // SubresourceIndex (Type=0) ou Footprint.Offset (Type=1)
+	Format   uint32
+	Width    uint32
+	Height   uint32
+	Depth    uint32
+	RowPitch uint32
+	_pad1    uint32
 }
 
 type dxgiSwapChainDesc1 struct {
@@ -424,7 +426,7 @@ func (h *HostD3D12) initPresentPipeline() {
 			MipLevels:        1,
 			Format:           40, // DXGI_FORMAT_D32_FLOAT
 			SampleCount:      1,
-			Layout:           0, // UNKNOWN
+			Layout:           0,   // UNKNOWN
 			Flags:            0x2, // D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
 		}
 		type d3d12ClearValueDS struct {
@@ -854,7 +856,6 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				rtHasDraws := make(map[uint64]bool, 32)
 				csRootBound := false
 				csDispatchCount := 0
-				cbAllocSlot := uint64(0)
 				for idxPass, d := range draws {
 					if d.IsCompute {
 						if d.HostPSO != 0 && h.ComputeRootSig != 0 && d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
@@ -886,9 +887,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								csRootBound = true
 							}
 							if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
-								cbSlot := (cbAllocSlot % 8192) * 16384
-								cbAllocSlot++
-								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 128<<20)[cbSlot : cbSlot+16384]
+								cbSlot := uint64(3584+(csDispatchCount%512)) * 16384
+								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 64<<20)[cbSlot : cbSlot+16384]
 								clear(dstCB)
 								if len(d.CBData) > 0 {
 									cpN := len(d.CBData)
@@ -913,9 +913,11 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								gz = 64
 							}
 							_ = comCall(h.CmdList, 14, uintptr(gx), uintptr(gy), uintptr(gz))
-							uavBr := d3d12ResourceBarrier{Type: 2} // D3D12_RESOURCE_BARRIER_TYPE_UAV (synchronise les Compute chaînés)
-							_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&uavBr)))
 							csDispatchCount++
+							if csDispatchCount&15 == 0 {
+								uavBr := d3d12ResourceBarrier{Type: 2}
+								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&uavBr)))
+							}
 						}
 						continue
 					}
@@ -1225,10 +1227,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					_ = comCall(h.CmdList, 25, pso)           // SetPipelineState
 					// Upload Constant Buffers VS (b0, param 0) et PS (b1, param 2) : 16 KiB alignés chacun
 					if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
-						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 128<<20)
-						vsSlot := (cbAllocSlot % 8192) * 16384
-						psSlot := ((cbAllocSlot + 1) % 8192) * 16384
-						cbAllocSlot += 2
+						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 64<<20)
+						vsSlot := uint64((idxPass*2)%4096) * 16384
 						dstVS := cbAll[vsSlot : vsSlot+16384]
 						clear(dstVS)
 						if len(d.CBData) > 0 {
@@ -1246,6 +1246,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						copy(udVS, d.UserData[:])
 						_ = comCall(h.CmdList, 38, 0, uintptr(h.UploadCBGPU+vsSlot)) // b0 (VS)
 
+						psSlot := uint64((idxPass*2+1)%4096) * 16384
 						dstPS := cbAll[psSlot : psSlot+16384]
 						clear(dstPS)
 						if len(d.PSCBData) > 0 {
@@ -1486,16 +1487,16 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			}
 			if !wantSnap {
 				if skipHostPresent {
-				// On met uniquement à jour les RenderTargets offscreen sans toucher au backbuffer affiché
+					// On met uniquement à jour les RenderTargets offscreen sans toucher au backbuffer affiché
+					b2 := d3d12ResourceBarrier{Resource: bb, Subresource: 0xFFFFFFFF, StateBefore: 0x4 /* RENDER_TARGET */, StateAfter: 0 /* PRESENT */}
+					_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&b2)))
+					_ = comCall(h.CmdList, 9) // CommandList::Close
+					lists := [1]uintptr{h.CmdList}
+					_ = comCall(h.Queue, 10, 1, uintptr(unsafe.Pointer(&lists[0])))
+					h.waitGPU()
+					return
+				}
 				b2 := d3d12ResourceBarrier{Resource: bb, Subresource: 0xFFFFFFFF, StateBefore: 0x4 /* RENDER_TARGET */, StateAfter: 0 /* PRESENT */}
-				_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&b2)))
-				_ = comCall(h.CmdList, 9) // CommandList::Close
-				lists := [1]uintptr{h.CmdList}
-				_ = comCall(h.Queue, 10, 1, uintptr(unsafe.Pointer(&lists[0])))
-				h.waitGPU()
-				return
-			}
-			b2 := d3d12ResourceBarrier{Resource: bb, Subresource: 0xFFFFFFFF, StateBefore: 0x4 /* RENDER_TARGET */, StateAfter: 0 /* PRESENT */}
 				_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&b2)))
 			}
 		}
@@ -1546,8 +1547,17 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						meshDraws++
 					}
 				}
-				meshTblSlot := firstMeshUD[2] >> 5
-				meshTblReady := meshTblSlot < BindlessMaxSlots && (h.BindlessHashes[meshTblSlot] != 0 || (meshTblSlot+1 < BindlessMaxSlots && h.BindlessHashes[meshTblSlot+1] != 0))
+				meshTbl0Slot := firstMeshUD[0] >> 5
+				meshTbl1Slot := firstMeshUD[2] >> 5
+				tbl0Hits, tbl1Hits := 0, 0
+				for k := uint32(0); k < 16; k++ {
+					if meshTbl0Slot+k < BindlessMaxSlots && h.BindlessHashes[meshTbl0Slot+k] != 0 {
+						tbl0Hits++
+					}
+					if meshTbl1Slot+k < BindlessMaxSlots && h.BindlessHashes[meshTbl1Slot+k] != 0 {
+						tbl1Hits++
+					}
+				}
 				meshRootVA := uint64(firstMeshUD[6]) | (uint64(firstMeshUD[7]) << 32)
 				if meshRootVA < 0x100000000 {
 					meshRootVA = uint64(firstMeshUD[4]) | (uint64(firstMeshUD[5]) << 32)
@@ -1561,7 +1571,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					"firstMeshUD", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
 						firstMeshUD[0], firstMeshUD[1], firstMeshUD[2], firstMeshUD[3],
 						firstMeshUD[4], firstMeshUD[5], firstMeshUD[6], firstMeshUD[7]),
-					"meshTblReady", meshTblReady, "meshRootMapped", meshRootMapped,
+					"tbl0Hits", tbl0Hits, "tbl1Hits", tbl1Hits, "bPending", PendingBindlessCount(), "meshRootMapped", meshRootMapped,
 					"ptPages", h.PageNextView, "ptPending", len(h.PageBufs), "ptBlks", h.PageNextBlk-1)
 				start := len(draws) - 12
 				if start < 0 {
@@ -1649,7 +1659,7 @@ func (h *HostD3D12) dumpNonBlackOffscreenRTs() {
 	src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.ReadbackPtr))), pitch*ht)
 	checked, nonBlackRTs := 0, 0
 	for va, rt := range h.RTCache {
-		if rt == nil || rt.res == 0 || (!rt.initClear && !rt.isUAV) || checked >= 256 {
+		if rt == nil || rt.res == 0 || !rt.initClear || checked >= 96 {
 			continue
 		}
 		checked++

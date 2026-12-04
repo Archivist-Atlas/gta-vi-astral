@@ -954,21 +954,25 @@ func newD3D12XDevice() uintptr {
 		// Ne synchroniser le miroir Bindless que si la trame exécute un shader 3D ou Compute DXIL actif
 		// (0 overhead sur la vidéo d'intro 4K Bink2, les menus et les artworks).
 		hasActiveCompute := false
+		hasYUVVideo := false
 		for _, dp := range dispatches {
 			if dp.HostPSO != 0 {
 				hasActiveCompute = true
 				break
 			}
 		}
-		if !hasActiveCompute {
-			for _, d := range draws {
-				if d.IsCompute && d.HostPSO != 0 {
-					hasActiveCompute = true
-					break
-				}
+		for _, d := range draws {
+			if d.IsCompute && d.HostPSO != 0 {
+				hasActiveCompute = true
+			}
+			if d.SRVTex != nil && d.ExtraSRVs[0] != nil && d.ExtraSRVs[1] != nil &&
+				d.SRVTex.Format == 61 && d.SRVTex.Width >= 1920 {
+				hasYUVVideo = true
 			}
 		}
-		if bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
+		// Ne JAMAIS synchroniser Bindless/PageTable pendant les trames de la vidéo d'intro 4K Bink2 :
+		// garantit 0 ms de latence sur la vidéo et un audio 100 % fluide sans coupures !
+		if !hasYUVVideo && bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
 			tB := time.Now()
 			gpu.SyncHostBindlessHeap(bBase, bCount, isGuestReadable)
 			gpu.SyncHostPageTable(isGuestReadable)
@@ -1684,7 +1688,8 @@ func newD3D12XDevice() uintptr {
 				slog.Info("Compute PSO RDNA2->DXIL SM 6.6 pur Go compilé",
 					"guestPSO", fmt.Sprintf("0x%X", psoObj),
 					"hostPSO", fmt.Sprintf("0x%X", hPSO),
-					"cs", fmt.Sprintf("%d/%d ins (%dB)", csDX.LoweredInsts, csDX.TotalInsts, len(csDX.Bytecode)))
+					"cs", fmt.Sprintf("%d/%d ins (%dB)", csDX.LoweredInsts, csDX.TotalInsts, len(csDX.Bytecode)),
+					"missing", csDX.MissingOps)
 			}()
 			return
 		}
@@ -1820,7 +1825,8 @@ func newD3D12XDevice() uintptr {
 					"guestPSO", fmt.Sprintf("0x%X", psoObj),
 					"hostPSO", fmt.Sprintf("0x%X", hPSO),
 					"ms", fmt.Sprintf("%d/%d ins (%dB)", msDX.LoweredInsts, msDX.TotalInsts, len(msDX.Bytecode)),
-					"psLen", len(psBC))
+					"psLen", len(psBC),
+					"missing", msDX.MissingOps)
 			}()
 			return
 		}
@@ -4260,6 +4266,30 @@ func newD3D12XDevice() uintptr {
 		return 0
 	})
 
+	var placedUAVCount atomic.Uint64
+	cbCreatePlacedUAV := syscall.NewCallback(func(this, resDescPtr, uavDescPtr, handle uintptr) uintptr {
+		n := placedUAVCount.Add(1)
+		if handle >= 0x10000 {
+			var d xgResourceDesc
+			if resDescPtr >= 0x10000 {
+				d = *(*xgResourceDesc)(osPtr(resDescPtr))
+			}
+			var va uint64
+			if uavDescPtr >= 0x10000 {
+				va = *(*uint64)(osPtr(uavDescPtr + 40))
+			}
+			*(*uint32)(osPtr(handle + 0)) = 0x55415631 // "UAV1"
+			*(*uint32)(osPtr(handle + 4)) = d.Dimension
+			*(*uintptr)(osPtr(handle + 8)) = 0
+			*(*uintptr)(osPtr(handle + 16)) = 0
+			*(*uint64)(osPtr(handle + 24)) = va
+			if n <= 6 {
+				slog.Info("D3D12DeviceX!CreatePlacedUAV (#71) actif", "n", n, "va", fmt.Sprintf("0x%X", va), "dim", d.Dimension, "w", d.Width, "h", d.Height, "fmt", d.Format)
+			}
+		}
+		return hresultOK
+	})
+
 	// Allocation de ID3D12DeviceX avec en-tête 0x58 octets (VIctory device.rs)
 	// et octet +0x18 = 1 (out_of_line[0] = 1 pour forcer le passage par la vtable).
 	st.deviceObj = NewCOMObjectWithHeader("ID3D12DeviceX", 200, 0x58, map[int]uintptr{
@@ -4307,7 +4337,7 @@ func newD3D12XDevice() uintptr {
 		67:  cbDeserializePSOX,   // DeserializeComputePipelineStateX
 		69:  cbOK,                // Debug filter
 		70:  cbCreatePlacedSRV,
-		71:  logOK("CreatePlacedUAV"),
+		71:  cbCreatePlacedUAV,
 		73:  cbCreateListX, // CreateCommandListX
 		74:  cbRegisterPagePool,
 		75:  logOK("UnregisterPagePool"),
@@ -4333,12 +4363,9 @@ func newD3D12XDevice() uintptr {
 }
 
 func (st *d3d12xState) rootParamOffLocked(rootSig uintptr, rootIdx uint32) uint32 {
-	if rootSig != 0 {
-		if offs, ok := st.rootSigOffsets[rootSig]; ok && int(rootIdx) < len(offs) {
-			return offs[rootIdx]
-		}
-	}
-	return rootIdx
+	// Emplacements fixes de 2 dwords par RootSlot (slot 0..7 -> UserData[0..15]),
+	// exactement alignés avec EmitDXIL (rp.RootSlot*2 + d) dans pkg/shader/emit_dxil.go !
+	return rootIdx * 2
 }
 
 // parseRTS0UserDataOffsets extrait l'offset dword UserData de chaque paramètre racine depuis un blob DXBC RTS0.

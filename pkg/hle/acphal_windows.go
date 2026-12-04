@@ -516,7 +516,9 @@ func bindAcpHal(t *LiveTable) {
 						outBytes := unsafe.Slice((*byte)(osPtr(uintptr(outPtr))), nBytes)
 						kept := st.pcmBuf[first*ch : (first+frames)*ch]
 						const inv32768 = float32(1.0 / 32768.0)
-						if c.options&xapuDeinterleaved != 0 && ch == 2 {
+						if os.Getenv("ASTRAL_MUTE") == "1" {
+							clear(outBytes)
+						} else if c.options&xapuDeinterleaved != 0 && ch == 2 {
 							rightBase := frames * 4
 							for i := 0; i < frames; i++ {
 								l := math.Float32bits(float32(kept[i*2]) * inv32768)
@@ -525,12 +527,8 @@ func bindAcpHal(t *LiveTable) {
 								binary.LittleEndian.PutUint32(outBytes[rightBase+i*4:], r)
 							}
 						} else {
-							if os.Getenv("ASTRAL_MUTE") == "1" {
-								clear(outBytes[:len(kept)*4])
-							} else {
-								for i, sample := range kept {
-									binary.LittleEndian.PutUint32(outBytes[i*4:], math.Float32bits(float32(sample)*inv32768))
-								}
+							for i, sample := range kept {
+								binary.LittleEndian.PutUint32(outBytes[i*4:], math.Float32bits(float32(sample)*inv32768))
 							}
 						}
 					}

@@ -276,14 +276,14 @@ func analyzeDirtyRegs(insts []GFX10Inst, blocks []dxilCFGBlock) dxilDirtyRegs {
 				markV(vdst)
 			case EncVOPC:
 				op := (ins.Word0 >> 17) & 0xFF
-				if (op >= 0x20 && op < 0x40) || (op >= 0x90 && op < 0xA0) || (op >= 0xD0 && op < 0xE0) {
+				if (op >= 0x10 && op < 0x20) || (op >= 0x30 && op < 0x40) || (op >= 0x90 && op < 0xA0) || (op >= 0xD0 && op < 0xE0) {
 					d.exec = true
 				} else {
 					d.vcc = true
 				}
 			case EncVOP3:
 				op := (ins.Word0 >> 16) & 0x3FF
-				if (op >= 0x20 && op < 0x40) || (op >= 0x90 && op < 0xA0) || (op >= 0xD0 && op < 0xE0) {
+				if (op >= 0x10 && op < 0x20) || (op >= 0x30 && op < 0x40) || (op >= 0x90 && op < 0xA0) || (op >= 0xD0 && op < 0xE0) {
 					d.exec = true
 				}
 				vdst := ins.Word0 & 0xFF
