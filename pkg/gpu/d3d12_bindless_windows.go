@@ -95,8 +95,13 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		h.bindlessValidBytes = heapBytes
 	}
 
-	// Réinitialise l'anneau UPLOAD bindless à chaque début de synchronisation de trame
-	h.bindlessUploadOff = 0
+	// Ne réinitialiser l'anneau UPLOAD bindless QUE lorsqu'il approche de sa capacité (64 MiB),
+	// en invalidant alors BindlessHashes pour ré-uploader proprement les buffers actifs.
+	// Réinitialiser à 0 à chaque trame écrasait les données des buffers déjà miroités !
+	if h.bindlessUploadOff > bindlessBufCap-(4<<20) {
+		h.bindlessUploadOff = 0
+		clear(h.BindlessHashes)
+	}
 	bufSlice := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.BindlessBufPtr))), bindlessBufCap)
 	pageValidCache := make(map[uint64]bool, 64)
 	checkReadableCached := func(va uint64, sz uint32) bool {
@@ -117,7 +122,7 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 
 	tStart := time.Now()
 	var mirroredBuf, mirroredTex, mirroredUAV, dirtyCount uint32
-	const maxUpdatesPerFrame = 512
+	const maxUpdatesPerFrame = 2048
 
 	writeRawBufferSRV := func(slot uint32, guestVA uint64, byteLen uint32) bool {
 		if guestVA < 0x10000 || guestVA >= 0x800000000000 || byteLen == 0 {
@@ -181,6 +186,32 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		return true
 	}
 
+type d3d12Tex2DUAVDesc struct {
+	Format        uint32
+	ViewDimension uint32 // 4 = D3D12_UAV_DIMENSION_TEXTURE2D
+	MipSlice      uint32
+	PlaneSlice    uint32
+}
+
+	writeTex2DUAV := func(slot uint32, guestVA uint64) bool {
+		if guestVA == 0 {
+			return false
+		}
+		rt, ok := h.RTCache[guestVA]
+		if !ok || rt == nil || rt.res == 0 {
+			return false
+		}
+		uav := d3d12Tex2DUAVDesc{
+			Format:        28, // DXGI_FORMAT_R8G8B8A8_UNORM
+			ViewDimension: 4,  // D3D12_UAV_DIMENSION_TEXTURE2D
+			MipSlice:      0,
+			PlaneSlice:    0,
+		}
+		cpuH := h.SRVCPUStart + uintptr(slot)*h.SRVStride
+		_ = comCall(h.Device, 19, rt.res, 0, uintptr(unsafe.Pointer(&uav)), cpuH)
+		return true
+	}
+
 	writeRawUAV := func(slot uint32) bool {
 		if h.ComputeUAVBuf == 0 {
 			return false
@@ -198,9 +229,9 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		return true
 	}
 
-	// Parcours rapide en mémoire contiguë (zéro VirtualQuery par page) avec budget temps strict 2 ms/trame
+	// Parcours rapide en mémoire contiguë (zéro VirtualQuery par page) avec budget temps strict 4 ms/trame
 	for slot := uint32(0); slot < numDescs && dirtyCount < maxUpdatesPerFrame; slot++ {
-		if slot&255 == 0 && slot > 0 && time.Since(tStart) > 2*time.Millisecond {
+		if slot&255 == 0 && slot > 0 && time.Since(tStart) > 4*time.Millisecond {
 			break
 		}
 		p := guestHeapBase + uintptr(slot)*32
@@ -246,7 +277,7 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 					dirtyCount++
 				}
 				h.BindlessHashes[slot] = hash
-			} else if dim == 3 { // Texture2D SRV
+			} else if dim == 2 || dim == 3 || dim == 4 { // Texture1D/2D SRV
 				if writeTex2DSRV(slot, va) {
 					h.BindlessHashes[slot] = hash
 					mirroredTex++
@@ -254,8 +285,13 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 				}
 			}
 
-		case 0x55415631: // "UAV1" -> RWByteAddressBuffer RAW UAV
-			if writeRawUAV(slot) {
+		case 0x55415631: // "UAV1" -> Texture2D UAV si RT offscreen connu, sinon RWByteAddressBuffer RAW UAV
+			va := q[3]
+			if writeTex2DUAV(slot, va) {
+				h.BindlessHashes[slot] = hash
+				mirroredUAV++
+				dirtyCount++
+			} else if writeRawUAV(slot) {
 				h.BindlessHashes[slot] = hash
 				mirroredUAV++
 				dirtyCount++

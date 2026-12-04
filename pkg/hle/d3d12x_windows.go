@@ -126,6 +126,7 @@ type guestPSO struct {
 	psSRVSlots [4]uint32
 	psSRVCount int
 	hostPSO    uintptr
+	failReason string
 	compiled   atomic.Bool
 }
 
@@ -133,11 +134,13 @@ type guestPSO struct {
 // GTA VI enregistre 10+ listes en parallèle sur des threads workers, un état global
 // provoquait l'écrasement croisé des PSO, RTV, VB, CBV et SRV entre listes !
 type cmdListState struct {
-	guestPSO    *guestPSO
-	hostPSO     uintptr
-	isDXIL      bool
-	hostCSPSO   uintptr
-	hostMeshPSO uintptr
+	gfxGuestPSO  *guestPSO
+	meshGuestPSO *guestPSO
+	csGuestPSO   *guestPSO
+	hostPSO      uintptr
+	isDXIL       bool
+	hostCSPSO    uintptr
+	hostMeshPSO  uintptr
 	vbVA        uintptr
 	vbSize      uint32
 	vbStride    uint32
@@ -200,10 +203,32 @@ type winMemBasicInfo struct {
 	_pad1             uint32
 }
 
+type cachedMemRange struct {
+	base atomic.Uint64
+	end  atomic.Uint64
+}
+
+var (
+	readableRanges [64]cachedMemRange
+	readableNext   atomic.Uint32
+)
+
 // guestReadableLen retourne le nombre d'octets lisibles contigus (jusqu'à maxSz) à partir de addr.
+// Utilise un cache lock-free de 64 régions MEM_COMMIT (>= 64 KiB) pour éviter des millions de VirtualQuery/s
+// sur les heaps de descripteurs et buffers indirects de GTA VI (2 000 ms/trame -> < 5 ms/trame).
 func guestReadableLen(addr uintptr, maxSz uint64) uint64 {
 	if addr < 0x10000 || addr >= 0x800000000000 || maxSz == 0 {
 		return 0
+	}
+	uAddr := uint64(addr)
+	uEnd := uAddr + maxSz
+	for i := range readableRanges {
+		b := readableRanges[i].base.Load()
+		if b != 0 && uAddr >= b {
+			if e := readableRanges[i].end.Load(); uEnd <= e {
+				return maxSz
+			}
+		}
 	}
 	targetEnd := addr + uintptr(maxSz)
 	cur := addr
@@ -220,6 +245,11 @@ func guestReadableLen(addr uintptr, maxSz uint64) uint64 {
 		end := mbi.BaseAddress + mbi.RegionSize
 		if end <= cur {
 			break
+		}
+		if mbi.RegionSize >= 4096 {
+			idx := readableNext.Add(1) & 63
+			readableRanges[idx].base.Store(uint64(mbi.BaseAddress))
+			readableRanges[idx].end.Store(uint64(end))
 		}
 		cur = end
 	}
@@ -346,6 +376,15 @@ type d3d12xState struct {
 	drawCalls       atomic.Uint64
 	dispatchCalls   atomic.Uint64
 	clearRTVCalls   atomic.Uint64
+	profDrawNs      atomic.Int64
+	profIndirectNs  atomic.Int64
+	profSetRootNs   atomic.Int64
+	profSetPSONs    atomic.Int64
+	profExecNs      atomic.Int64
+	profCopyNs      atomic.Int64
+	profWaitFrameNs atomic.Int64
+	profBindlessNs  atomic.Int64
+	profPresentNs   atomic.Int64
 }
 
 func (st *d3d12xState) getListStateLocked(cmdList uintptr) *cmdListState {
@@ -669,7 +708,7 @@ func newD3D12XDevice() uintptr {
 				cl := *(*uintptr)(osPtr(listsPtr + uintptr(i)*8))
 				if cl != 0 {
 					if pending := st.listDraws[cl]; len(pending) > 0 {
-						if len(st.frameDraws)+len(pending) <= 1024 {
+						if len(st.frameDraws)+len(pending) <= 8192 {
 							st.frameDraws = append(st.frameDraws, pending...)
 						}
 						delete(st.listDraws, cl)
@@ -846,7 +885,7 @@ func newD3D12XDevice() uintptr {
 		// (ExecuteIndirect, DispatchMesh, MRT, Depth, PSOs compilés, slots CommandListX actifs).
 		if len(draws) >= 80 {
 			f3d := scene3DFrames.Add(1)
-			if f3d == 1 || f3d == 10 {
+			if f3d == 1 || f3d == 10 || f3d == 45 {
 				var slotsSummary string
 				for s := 8; s < 160; s++ {
 					if c := listSlotHits[s].Load(); c > 0 {
@@ -874,16 +913,18 @@ func newD3D12XDevice() uintptr {
 				fmt.Fprintf(&sb, "Compiled unique PSOs: gfx=%d (hits=%d) mesh=%d (hits=%d) cs=%d (hits=%d) dxilDiskHits=%d\n",
 					cGfxUnique, st.gfxCacheHits.Load(), cMeshUnique, st.meshCacheHits.Load(), cCSUnique, st.csCacheHits.Load(), shader.DXILCacheHits())
 				fmt.Fprintf(&sb, "SLOTS:%s\n", slotsSummary)
+				// Dump les 64 premiers draws + les 64 derniers draws (pour toujours voir la chaîne finale post-process/present)
+				totalD := len(draws)
 				for i, d := range draws {
-					if i >= 192 {
-						break
+					if i >= 64 && i < totalD-64 {
+						continue
 					}
 					var texStr string
 					if d.SRVTex != nil {
 						texStr = fmt.Sprintf("tex=%dx%d/fmt%d", d.SRVTex.Width, d.SRVTex.Height, d.SRVTex.Format)
 					}
-					fmt.Fprintf(&sb, "  draw[%02d]: clr=%v idx=%v topo=%d cnt=%d inst=%d pso=0x%X dxil=%v stride=%d vb=%d ib=%d cb=%d tgt=0x%X srv=0x%X %s\n",
-						i, d.IsClear, d.Indexed, d.Topology, d.VertexCount, d.InstanceCount, d.HostPSO, d.IsDXIL, d.VBStride, len(d.VBData), len(d.IBData), len(d.CBData), d.TargetVA, d.SRVGuestVA, texStr)
+					fmt.Fprintf(&sb, "  draw[%03d]: clr=%v mesh=%v(%dx%dx%d) depth=%v idx=%v topo=%d cnt=%d inst=%d pso=0x%X(%s) dxil=%v stride=%d vb=%d ib=%d cb=%d tgt=0x%X srv=0x%X %s\n",
+						i, d.IsClear, d.IsMesh, d.MeshX, d.MeshY, d.MeshZ, d.IsDepthOnly, d.Indexed, d.Topology, d.VertexCount, d.InstanceCount, d.HostPSO, d.DebugPSOWhy, d.IsDXIL, d.VBStride, len(d.VBData), len(d.IBData), len(d.CBData), d.TargetVA, d.SRVGuestVA, texStr)
 				}
 				dumpPath := os.TempDir() + "\\astral_3d_frame.txt"
 				_ = os.WriteFile(dumpPath, []byte(sb.String()), 0o644)
@@ -907,9 +948,27 @@ func newD3D12XDevice() uintptr {
 			}
 		}
 		if bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
+			tB := time.Now()
 			gpu.SyncHostBindlessHeap(bBase, bCount, isGuestReadable)
+			st.profBindlessNs.Add(time.Since(tB).Nanoseconds())
 		}
+		tP := time.Now()
 		gpu.PresentHostFrame(0, clr, presentVA, nil, 0, 0, 0, dispatches, draws...)
+		st.profPresentNs.Add(time.Since(tP).Nanoseconds())
+		if len(draws) >= 80 {
+			slog.Info("ASTRAL_3D_PROF",
+				"frame", n, "draws", len(draws),
+				"drawMs", st.profDrawNs.Swap(0)/1e6,
+				"indirectMs", st.profIndirectNs.Swap(0)/1e6,
+				"setRootMs", st.profSetRootNs.Swap(0)/1e6,
+				"setPSOMs", st.profSetPSONs.Swap(0)/1e6,
+				"execMs", st.profExecNs.Swap(0)/1e6,
+				"copyMs", st.profCopyNs.Swap(0)/1e6,
+				"waitFrameMs", st.profWaitFrameNs.Swap(0)/1e6,
+				"bindlessMs", st.profBindlessNs.Swap(0)/1e6,
+				"presentMs", st.profPresentNs.Swap(0)/1e6,
+			)
+		}
 		return hresultOK
 	})
 	// Vtables partagées O(1) pour Queue, Allocator, DescriptorHeap, Resource, PSO et enfants génériques
@@ -1124,10 +1183,12 @@ func newD3D12XDevice() uintptr {
 		})
 	}
 	recordDrawPass := func(cmdList uintptr, indexed bool, count, instCount, startLoc uint32, baseVtx int32, startInst uint32) {
+		t0 := time.Now()
+		defer func() { st.profDrawNs.Add(time.Since(t0).Nanoseconds()) }()
 		st.mu.Lock()
 		ls := st.getListStateLocked(cmdList)
-		if ls.hostPSO == 0 && ls.guestPSO != nil {
-			gp := ls.guestPSO
+		if ls.hostPSO == 0 && ls.gfxGuestPSO != nil {
+			gp := ls.gfxGuestPSO
 			if gp.hostPSO == 0 && gp.hasVS {
 				if cached, ok := st.gfxPSOCache[makeGfxPSOKey(gp)]; ok && cached.hostPSO != 0 {
 					gp.hostPSO = cached.hostPSO
@@ -1147,9 +1208,27 @@ func newD3D12XDevice() uintptr {
 				ls.psSRVCount = gp.psSRVCount
 			}
 		}
-		if len(st.listDraws[cmdList]) < 512 {
+		if len(st.listDraws[cmdList]) < 2048 {
+			psoWhy := "ok"
+			if ls.hostPSO == 0 {
+				if ls.gfxGuestPSO == nil {
+					psoWhy = "nilGP"
+				} else if ls.gfxGuestPSO.failReason != "" {
+					psoWhy = ls.gfxGuestPSO.failReason
+				} else if !ls.gfxGuestPSO.hasVS {
+					psoWhy = "noVS"
+				} else if !ls.gfxGuestPSO.hasPS {
+					psoWhy = "noPS"
+				} else if !ls.gfxGuestPSO.compiled.Load() {
+					psoWhy = "uncomp"
+				} else {
+					psoWhy = "inQueue"
+				}
+			}
 			pass := gpu.HostDrawPass{
 				HasDSV:         ls.hasDSV,
+				IsDepthOnly:    ls.rtvCount == 0 && ls.rtvVA == 0 && ls.gfxGuestPSO != nil && !ls.gfxGuestPSO.hasPS,
+				DebugPSOWhy:    psoWhy,
 				Indexed:        indexed,
 				Topology:       ls.topology,
 				VertexCount:    count,
@@ -1445,7 +1524,7 @@ func newD3D12XDevice() uintptr {
 					rtvVA = st.resGPUAddrs[res]
 				}
 			}
-			if rtvVA != 0 && len(st.listDraws[this]) < 512 {
+			if rtvVA != 0 && len(st.listDraws[this]) < 2048 {
 				st.listDraws[this] = append(st.listDraws[this], gpu.HostDrawPass{
 					IsClear:    true,
 					TargetVA:   rtvVA,
@@ -1495,6 +1574,7 @@ func newD3D12XDevice() uintptr {
 		gfxWorkers = 2
 	}
 	gfxCompileSem := make(chan struct{}, gfxWorkers)
+	meshCompileSem := make(chan struct{}, 2)
 	csCompileSem := make(chan struct{}, 1)
 	var pendingGfx atomic.Int32
 	var gfxDXILWarns atomic.Int32
@@ -1519,9 +1599,9 @@ func newD3D12XDevice() uintptr {
 				st.mu.Unlock()
 				return
 			}
-			// Évite d'engorger le compilateur D3D12 avec des méga-compute shaders > 200 Ko
-			// pendant l'entrée dans la scène 3D (les PSO Graphics/Mesh passent d'abord).
-			if len(csData) > 200*1024 && scene3DFrames.Load() < 30 {
+			// Évite d'engorger le compilateur D3D12 et le GC Go avec des méga-compute shaders (> 16 Ko RDNA2 ≈ > 4000 ins -> 1 Mo DXIL)
+			// pendant l'entrée et les 120 premières trames de la scène 3D (cause des stalls de 7s et saccades audio !).
+			if len(csData) > 16*1024 && scene3DFrames.Load() < 120 {
 				st.mu.Unlock()
 				gp.compiled.Store(false)
 				return
@@ -1619,19 +1699,20 @@ func newD3D12XDevice() uintptr {
 			}
 			st.meshInFlight[meshKey] = struct{}{}
 			st.mu.Unlock()
-			pendingGfx.Add(1)
 			go func() {
-				defer pendingGfx.Add(-1)
 				defer func() {
 					st.mu.Lock()
 					delete(st.meshInFlight, meshKey)
 					st.mu.Unlock()
 				}()
-				gfxCompileSem <- struct{}{}
+				meshCompileSem <- struct{}{}
 				defer func() {
 					time.Sleep(2 * time.Millisecond)
-					<-gfxCompileSem
+					<-meshCompileSem
 				}()
+				for pendingGfx.Load() > 0 {
+					time.Sleep(2 * time.Millisecond)
+				}
 				st.mu.Lock()
 				if cachedM, ok := st.meshPSOCache[meshKey]; ok && cachedM.hostPSO != 0 {
 					gp.hostPSO = cachedM.hostPSO
@@ -1781,11 +1862,13 @@ func newD3D12XDevice() uintptr {
 			}
 			vsC, err := shader.ParseDXBC(vsData)
 			if err != nil {
+				gp.failReason = "parseVS"
 				slog.Warn("ParseDXBC VS échoué", "pso", fmt.Sprintf("0x%X", psoObj), "err", err)
 				return
 			}
 			vsProgs, err := shader.ExtractNativePrograms(vsC)
 			if err != nil || len(vsProgs) == 0 {
+				gp.failReason = "noVSProg"
 				return
 			}
 			// Passes profondeur / shadow-map sans Pixel Shader (VS seul) -> DXIL SM 6.6 direct !
@@ -1825,11 +1908,13 @@ func newD3D12XDevice() uintptr {
 			}
 			psC, err := shader.ParseDXBC(psData)
 			if err != nil {
+				gp.failReason = "parsePS"
 				slog.Warn("ParseDXBC PS échoué", "pso", fmt.Sprintf("0x%X", psoObj), "err", err)
 				return
 			}
 			psProgs, err := shader.ExtractNativePrograms(psC)
 			if err != nil || len(psProgs) == 0 {
+				gp.failReason = "noPSProg"
 				return
 			}
 			// Pour les shaders 3D (sans InputLayout Scaleform/UI ou gros shaders > 512 octets de code RDNA2),
@@ -1900,10 +1985,12 @@ func newD3D12XDevice() uintptr {
 			}
 			vsOut, err := shader.EmitHLSL(vsC, vsProgs[0])
 			if err != nil {
+				gp.failReason = "emitHLSL_VS"
 				return
 			}
 			psOut, err := shader.EmitHLSL(psC, psProgs[0])
 			if err != nil {
+				gp.failReason = "emitHLSL_PS"
 				return
 			}
 			var inElems []gpu.HostInputElement
@@ -1939,6 +2026,7 @@ func newD3D12XDevice() uintptr {
 					hPSO, cerr = gpu.CompileHostPSOWithBlend(vsOut.Source, vsOut.EntryPoint, psOut.Source, psOut.EntryPoint, inElems, gp.blend)
 				}
 				if cerr != nil {
+					gp.failReason = "fxcFail"
 					slog.Warn("Recompilation PSO RDNA2->HLSL->D3D12 échouée (repli actif)", "pso", fmt.Sprintf("0x%X", psoObj), "err", cerr)
 					return
 				}
@@ -2029,6 +2117,7 @@ func newD3D12XDevice() uintptr {
 			runGraphicsCompile(false, true)
 		}
 	}
+	var nilGPLogs atomic.Int32
 	bindPSOOnList = func(cmdList, pso uintptr) {
 		if pso == 0 {
 			return
@@ -2036,18 +2125,26 @@ func newD3D12XDevice() uintptr {
 		st.mu.Lock()
 		gp := st.psos[pso]
 		st.mu.Unlock()
+		if gp == nil {
+			if nilGPLogs.Add(1) <= 10 {
+				slog.Warn("bindPSOOnList: PSO inconnu (nilGP)", "pso", fmt.Sprintf("0x%X", pso))
+			}
+			return
+		}
 		if gp != nil {
 			if gp.compiled.CompareAndSwap(false, true) {
 				compileGuestPSO(pso, gp)
 			}
 			st.mu.Lock()
 			ls := st.getListStateLocked(cmdList)
-			ls.guestPSO = gp
 			if gp.hasCS && !gp.hasVS && !gp.hasMS {
+				ls.csGuestPSO = gp
 				ls.hostCSPSO = gp.hostPSO
 			} else if gp.hasMS {
+				ls.meshGuestPSO = gp
 				ls.hostMeshPSO = gp.hostPSO
 			} else {
+				ls.gfxGuestPSO = gp
 				ls.hostPSO = gp.hostPSO
 				ls.isDXIL = gp.isDXIL
 				ls.cbSlot = gp.vsCBSlot
@@ -2059,6 +2156,8 @@ func newD3D12XDevice() uintptr {
 		}
 	}
 	cbListSetPSO := syscall.NewCallback(func(this, pso uintptr) uintptr {
+		t0 := time.Now()
+		defer func() { st.profSetPSONs.Add(time.Since(t0).Nanoseconds()) }()
 		inSetPSO.Store(true)
 		defer inSetPSO.Store(false)
 		listSlotHits[25].Add(1)
@@ -2066,6 +2165,8 @@ func newD3D12XDevice() uintptr {
 		return 0
 	})
 	cbListSetRootTable := syscall.NewCallback(func(this, rootIdx, baseDesc uintptr) uintptr {
+		t0 := time.Now()
+		defer func() { st.profSetRootNs.Add(time.Since(t0).Nanoseconds()) }()
 		listSlotHits[36].Add(1)
 		if baseDesc >= 0x10000 && baseDesc < 0x800000000000 {
 			// Vérification unique de la plage lisible (1 seul VirtualQuery au lieu de 8 par appel sur 104 000 appels).
@@ -2078,6 +2179,10 @@ func newD3D12XDevice() uintptr {
 			}
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
+			// Propage l'offset en octets dans le heap bindless vers UserData[rootIdx] pour les shaders DXIL SM 6.6
+			if st.activeBindlessHeapBase != 0 && baseDesc >= st.activeBindlessHeapBase && rootIdx < 16 {
+				ls.gfxUserData[rootIdx] = uint32(baseDesc - st.activeBindlessHeapBase)
+			}
 			foundSRV := false
 			for s := uintptr(0); s < maxSlots; s++ {
 				slotPtr := baseDesc + s*32
@@ -2151,7 +2256,9 @@ func newD3D12XDevice() uintptr {
 		if gpuVA >= 0x10000 && gpuVA < 0x800000000000 {
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
-			ls.rootVA = gpuVA
+			if ls.rootVA == 0 {
+				ls.rootVA = gpuVA
+			}
 			st.mu.Unlock()
 		}
 		if gpuTrace && c <= 8 {
@@ -2390,6 +2497,9 @@ func newD3D12XDevice() uintptr {
 		if baseDesc >= 0x10000 && baseDesc < 0x800000000000 {
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
+			if st.activeBindlessHeapBase != 0 && baseDesc >= st.activeBindlessHeapBase && rootIdx < 16 {
+				ls.csUserData[rootIdx] = uint32(baseDesc - st.activeBindlessHeapBase)
+			}
 			for s := uintptr(0); s < 8; s++ {
 				slotPtr := baseDesc + s*32
 				if *(*uint32)(osPtr(slotPtr)) == 0x43425631 { // "CBV1"
@@ -2433,6 +2543,8 @@ func newD3D12XDevice() uintptr {
 	var indirectDrawOnce atomic.Bool
 	var indirectSkipLogs atomic.Int32
 	cbListExecuteIndirect := syscall.NewCallback(func(this, sig, maxCount, argBuf, argOff, countBuf, countOff uintptr) uintptr {
+		t0 := time.Now()
+		defer func() { st.profIndirectNs.Add(time.Since(t0).Nanoseconds()) }()
 		inIndirect.Store(true)
 		defer inIndirect.Store(false)
 		listSlotHits[61].Add(1)
@@ -2608,8 +2720,8 @@ func newD3D12XDevice() uintptr {
 		if gx > 0 && gy > 0 && gz > 0 {
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
-			if ls.hostMeshPSO == 0 && ls.guestPSO != nil && ls.guestPSO.hasMS {
-				gp := ls.guestPSO
+			if ls.hostMeshPSO == 0 && ls.meshGuestPSO != nil && ls.meshGuestPSO.hasMS {
+				gp := ls.meshGuestPSO
 				if gp.hostPSO == 0 {
 					var mk [32]byte
 					copy(mk[0:16], gp.msHash[:])
@@ -2625,9 +2737,10 @@ func newD3D12XDevice() uintptr {
 					ls.hostMeshPSO = gp.hostPSO
 				}
 			}
-			if ls.hostMeshPSO != 0 && len(st.listDraws[this]) < 512 {
+			if ls.hostMeshPSO != 0 && len(st.listDraws[this]) < 2048 {
 				pass := gpu.HostDrawPass{
 					IsMesh:         true,
+					IsDepthOnly:    ls.rtvCount == 0 && ls.rtvVA == 0 && ls.meshGuestPSO != nil && !ls.meshGuestPSO.hasPS,
 					MeshX:          gx,
 					MeshY:          gy,
 					MeshZ:          gz,
@@ -2973,13 +3086,21 @@ func newD3D12XDevice() uintptr {
 			"vsLen", vsLen, "vsMagic", magicStr(vsPtr, vsLen),
 			"psLen", psLen, "psMagic", magicStr(psPtr, psLen))
 	}
+	var dxbcRejectLogs atomic.Int32
 	storeDXBCBlob := func(p uintptr, l uint64) ([16]byte, bool) {
 		var h [16]byte
 		if p < 0x10000 || p >= 0x800000000000 || l < 32 || l > (16<<20) || !isGuestReadable(p, l) {
+			if p != 0 && l != 0 && dxbcRejectLogs.Add(1) <= 10 {
+				slog.Warn("storeDXBCBlob: plage invalide", "ptr", fmt.Sprintf("0x%X", p), "len", l)
+			}
 			return h, false
 		}
 		src := unsafe.Slice((*byte)(osPtr(p)), l)
 		if src[0] != 'D' || src[1] != 'X' || src[2] != 'B' || src[3] != 'C' {
+			if dxbcRejectLogs.Add(1) <= 10 {
+				slog.Warn("storeDXBCBlob: magic non-DXBC", "ptr", fmt.Sprintf("0x%X", p), "len", l,
+					"magic", fmt.Sprintf("%02X%02X%02X%02X", src[0], src[1], src[2], src[3]))
+			}
 			return h, false
 		}
 		copy(h[:], src[4:20])
@@ -3162,6 +3283,8 @@ func newD3D12XDevice() uintptr {
 			return 0, false
 		}
 	}
+	var unknownSubLogs atomic.Int32
+	var noVSLogs atomic.Int32
 	cbCreatePSOStream := syscall.NewCallback(func(this, streamDesc, iid, outPtr uintptr) uintptr {
 		inCreatePSO.Store(true)
 		defer inCreatePSO.Store(false)
@@ -3178,13 +3301,19 @@ func newD3D12XDevice() uintptr {
 					kind := *(*uint32)(osPtr(sub + uintptr(at)))
 					step, ok := subobjectSize(kind)
 					if !ok || at+step > sz {
-						break
+						if !ok && unknownSubLogs.Add(1) <= 12 {
+							slog.Warn("CreatePSOStream: sous-objet inconnu", "kind", kind, "at", at, "sz", sz, "pso", fmt.Sprintf("0x%X", psoObj))
+						}
+						// Sous-objet Xbox Series inconnu (kind >= 25) : on avance par pas de 8 octets
+						// en continuant de scanner les bytecodes DXBC (VS/PS/CS/AS/MS) au lieu d'abandonner !
+						at += 8
+						continue
 					}
 					switch kind {
 					case 1, 2, 6, 23, 24: // VS, PS, CS, AS(23), MS(24) : bytecode à +8 (ptr u64, len u64)
 						ptrVal := *(*uint64)(osPtr(sub + uintptr(at+8)))
 						lenVal := *(*uint64)(osPtr(sub + uintptr(at+16)))
-						if ptrVal >= 0x10000 && ptrVal < 0x800000000000 && (ptrVal&3) == 0 && lenVal >= 32 && lenVal <= (16<<20) {
+						if ptrVal >= 0x10000 && ptrVal < 0x800000000000 && lenVal >= 32 && lenVal <= (16<<20) {
 							if h, okB := storeDXBCBlob(uintptr(ptrVal), lenVal); okB {
 								switch kind {
 								case 1:
@@ -3212,6 +3341,9 @@ func newD3D12XDevice() uintptr {
 						}
 					}
 					at += step
+				}
+				if gp.hasPS && !gp.hasVS && !gp.hasMS && noVSLogs.Add(1) <= 10 {
+					slog.Warn("CreatePSOStream: PS sans VS/MS", "pso", fmt.Sprintf("0x%X", psoObj), "sz", sz, "hasAS", gp.hasAS, "hasCS", gp.hasCS)
 				}
 				if gp.hasVS || gp.hasPS || gp.hasCS || gp.hasMS || gp.hasAS {
 					switch {

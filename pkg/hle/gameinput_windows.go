@@ -132,8 +132,18 @@ func normU16Axis(v uint32, invert bool) float32 {
 // 1) XInput slots 0..3 (Xbox 360 / One / Series / PC XInput)
 // 2) winmm.dll HID/DirectInput slots 0..15 (DualSense PS5, DualShock 4, Switch Pro, manettes USB/BT génériques)
 // 3) Clavier Windows (WASD = stick gauche, flèches = D-Pad, Entrée/Espace = A, Retour = B, Y/F = Y, R = X, Échap = Menu).
+var giAutoStart = time.Now()
+
 func pollLiveGamepad() gameInputGamepadState {
 	var st gameInputGamepadState
+	if os.Getenv("ASTRAL_AUTO_A") == "1" {
+		if el := time.Since(giAutoStart); el >= 4*time.Second && el <= 25*time.Second {
+			if (el.Milliseconds() % 2000) < 200 {
+				st.Buttons |= giBtnA
+			}
+		}
+		return st
+	}
 	if !gpu.IsWindowFocused() {
 		return st
 	}

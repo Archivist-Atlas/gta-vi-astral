@@ -164,6 +164,11 @@ type HostD3D12 struct {
 	ReadbackPtr     uintptr
 	ReadbackPitch   uint32
 	introFrameCount uint32
+	scene3DCount    uint32
+	live3DCount     uint32
+	lastSnap3D      uint32
+	pending3DSnap   bool
+	pending3DIsLive bool
 	introReached    bool
 	introLogged     bool
 	yuvFrameCount   uint32
@@ -476,8 +481,8 @@ func (h *HostD3D12) initPresentPipeline() {
 		}
 	}
 
-	// 5. Buffer READBACK optionnel pour capture d'écran (ASTRAL_SCREENSHOT=1)
-	if os.Getenv("ASTRAL_SCREENSHOT") == "1" {
+	// 5. Buffer READBACK optionnel pour capture d'écran (ASTRAL_SCREENSHOT=1 ou ASTRAL_3D_SCREENSHOT=1)
+	if os.Getenv("ASTRAL_SCREENSHOT") == "1" || os.Getenv("ASTRAL_3D_SCREENSHOT") == "1" {
 		rbHeap := d3d12HeapProperties{Type: 3 /* READBACK */, CreationNodeMask: 1, VisibleNodeMask: 1}
 		var rbBuf uintptr
 		if int32(comCall(h.Device, 27,
@@ -667,7 +672,13 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&b1)))
 
 			// ID3D12GraphicsCommandList::ClearRenderTargetView (slot 48)
-			_ = comCall(h.CmdList, 48, rtv, uintptr(unsafe.Pointer(&clearColor[0])), 0, 0)
+			// Une fois les RT offscreen actifs, ne jamais effacer le backbuffer avec la couleur d'un RT offscreen
+			// (ex: un masque/shadow RT effacé à blanc 1,1,1,1) : partir sur noir propre (0,0,0,1).
+			bbClr := clearColor
+			if len(h.PresentVAs) > 0 {
+				bbClr = [4]float32{0, 0, 0, 1}
+			}
+			_ = comCall(h.CmdList, 48, rtv, uintptr(unsafe.Pointer(&bbClr[0])), 0, 0)
 
 			// Rejeu matériel des Compute Shaders (Dispatch) sur le GPU Windows hôte (avec heaps SM 6.6 Bindless liés !)
 			if len(dispatches) > 0 && h.ComputeRootSig != 0 && h.ComputeUAVGPU != 0 {
@@ -687,6 +698,13 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					_ = comCall(h.CmdList, 31, 3, h.NullSRVGPU) // SetComputeRootDescriptorTable(t1)
 					_ = comCall(h.CmdList, 31, 4, h.NullSRVGPU) // SetComputeRootDescriptorTable(t2)
 					_ = comCall(h.CmdList, 31, 5, h.NullSRVGPU) // SetComputeRootDescriptorTable(t3)
+				}
+				for _, rt := range h.RTCache {
+					if rt != nil && rt.res != 0 && rt.state != 0x8 {
+						br := d3d12ResourceBarrier{Resource: rt.res, Subresource: 0xFFFFFFFF, StateBefore: rt.state, StateAfter: 0x8 /* UNORDERED_ACCESS */}
+						_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br)))
+						rt.state = 0x8
+					}
 				}
 				for idxCS, cs := range dispatches {
 					if cs.HostPSO == 0 || cs.X == 0 || cs.Y == 0 || cs.Z == 0 {
@@ -725,6 +743,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			// Rejeu matériel des appels DrawInstanced sur le GPU Windows hôte
 			h.texUploadOff = 0
 			skipHostPresent := false
+			yuvRenderedThisFrame := false
 			if len(draws) > 0 && h.ReplayRootSig != 0 && h.ReplayPSO != 0 {
 				vp := d3d12Viewport{Width: float32(h.Width), Height: float32(h.Height), MinDepth: 0, MaxDepth: 1}
 				sc := d3d12Rect{Right: int32(h.Width), Bottom: int32(h.Height)}
@@ -810,7 +829,6 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				curTargetVA := uint64(0)
 				vbOff := uint64(0)
 				ibOff := uint64(0)
-				yuvRenderedThisFrame := false
 				bbDrawnThisFrame := false
 				rtHasDraws := make(map[uint64]bool, 32)
 				for idxPass, d := range draws {
@@ -836,11 +854,14 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						}
 						continue
 					}
-					if d.VertexCount == 0 || d.InstanceCount == 0 {
+					if !d.IsMesh && (d.VertexCount == 0 || d.InstanceCount == 0) {
 						continue
 					}
-					// Ignorer les passes depth-only (0 RTV liés et TargetVA==0) pour ne jamais écraser le backbuffer
-					if useOffscreenRT && d.NumTargets == 0 && d.TargetVA == 0 {
+					if d.IsMesh && (d.MeshX == 0 || d.MeshY == 0 || d.MeshZ == 0) {
+						continue
+					}
+					// Ignorer les passes sans RTV ni DSV (sauf passes depth-only avec DSV actif)
+					if useOffscreenRT && d.NumTargets == 0 && d.TargetVA == 0 && (!d.IsDepthOnly || h.DSVCPU == 0) {
 						continue
 					}
 					pso := d.HostPSO
@@ -895,7 +916,14 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							}
 						}
 					}
-					if wantRTVs[0] != curRTV || wantRTVCount != curRTVCount {
+					if d.IsDepthOnly && h.DSVCPU != 0 {
+						if curRTVCount != 0 {
+							_ = comCall(h.CmdList, 46, 0, 0, 0, uintptr(unsafe.Pointer(&h.DSVCPU))) // OMSetRenderTargets(0, nil, FALSE, &DSV)
+							curRTV = 0
+							curRTVCount = 0
+							curTargetVA = 0
+						}
+					} else if wantRTVs[0] != curRTV || wantRTVCount != curRTVCount {
 						var dsvArg uintptr
 						if d.HasDSV && h.DSVCPU != 0 && wantTargetVA != 0 {
 							dsvArg = uintptr(unsafe.Pointer(&h.DSVCPU))
@@ -1003,6 +1031,10 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							_ = comCall(h.CmdList, 32, paramIdx, h.NullSRVGPU)
 						}
 					}
+					if curTargetVA == 0 && yuvRenderedThisFrame && d.IsDXIL {
+						// Ne pas écraser une trame vidéo Bink2 (ex. "ROCKSTAR GAMES PRESENTS") sur le backbuffer par une passe 3D DXIL.
+						continue
+					}
 					if h.GammaCompositePSO != 0 && d.HostPSO == h.GammaCompositePSO && !d.Indexed && d.VertexCount == 3 {
 						if curTargetVA == 0 && yuvRenderedThisFrame {
 							continue
@@ -1078,8 +1110,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					_ = comCall(h.CmdList, 25, pso)           // SetPipelineState
 					// Upload Constant Buffers VS (b0, param 0) et PS (b1, param 2) : 16 KiB alignés chacun
 					if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
-						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 16<<20)
-						vsSlot := uint64((idxPass*2)%1024) * 16384
+						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 64<<20)
+						vsSlot := uint64((idxPass*2)%4096) * 16384
 						dstVS := cbAll[vsSlot : vsSlot+16384]
 						clear(dstVS)
 						if len(d.CBData) > 0 {
@@ -1097,7 +1129,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						copy(udVS, d.UserData[:])
 						_ = comCall(h.CmdList, 38, 0, uintptr(h.UploadCBGPU+vsSlot)) // b0 (VS)
 
-						psSlot := uint64((idxPass*2+1)%1024) * 16384
+						psSlot := uint64((idxPass*2+1)%4096) * 16384
 						dstPS := cbAll[psSlot : psSlot+16384]
 						clear(dstPS)
 						if len(d.PSCBData) > 0 {
@@ -1287,10 +1319,29 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			}
 
 			wantSnap := false
+			h.pending3DSnap = false
+			h.pending3DIsLive = false
 			dumpSnap := os.Getenv("ASTRAL_DUMP_FRAME") == "1"
-			if dumpSnap && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 && h.introReached {
-				h.introFrameCount++
-				if h.introFrameCount == 1 || h.introFrameCount == 90 {
+			snap3D := os.Getenv("ASTRAL_3D_SCREENSHOT") == "1"
+			if snap3D && len(draws) >= 80 && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 {
+				h.scene3DCount++
+				if !yuvRenderedThisFrame {
+					h.live3DCount++
+					if h.live3DCount == 1 || h.live3DCount == 10 || h.live3DCount == 30 {
+						h.pending3DSnap = true
+						h.pending3DIsLive = true
+						h.lastSnap3D = h.live3DCount
+					}
+				} else if h.scene3DCount == 15 || h.scene3DCount == 75 {
+					h.pending3DSnap = true
+					h.lastSnap3D = h.scene3DCount
+				}
+			}
+			if (dumpSnap && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 && h.introReached) || h.pending3DSnap {
+				if !h.pending3DSnap {
+					h.introFrameCount++
+				}
+				if h.pending3DSnap || h.introFrameCount == 1 || h.introFrameCount == 90 {
 					wantSnap = true
 					bSnap1 := d3d12ResourceBarrier{Resource: bb, Subresource: 0xFFFFFFFF, StateBefore: 0x4 /* RENDER_TARGET */, StateAfter: 0x800 /* COPY_SOURCE */}
 					_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&bSnap1)))
@@ -1337,7 +1388,17 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			slog.Error("Host D3D12 SwapChain::Present échoué", "hr", fmt.Sprintf("0x%08X", uint32(hrPres)), "removedReason", fmt.Sprintf("0x%08X", h.DeviceRemovedReason()))
 		}
 		h.waitGPU()
-		if os.Getenv("ASTRAL_DUMP_FRAME") == "1" && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 && (h.introFrameCount == 1 || h.introFrameCount == 90) && h.introReached {
+		if h.pending3DSnap && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 {
+			h.pending3DSnap = false
+			prefix := "astral_3d_snap"
+			if h.pending3DIsLive {
+				prefix = "astral_3d_live"
+			}
+			h.saveReadbackPNG(fmt.Sprintf("%s\\%s_%d.png", os.TempDir(), prefix, h.lastSnap3D))
+			if h.pending3DIsLive && h.lastSnap3D == 10 {
+				h.dumpNonBlackOffscreenRTs()
+			}
+		} else if os.Getenv("ASTRAL_DUMP_FRAME") == "1" && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 && (h.introFrameCount == 1 || h.introFrameCount == 90) && h.introReached {
 			h.saveReadbackPNG(fmt.Sprintf("%s\\astral_intro_%d.png", os.TempDir(), h.introFrameCount))
 		}
 		return
@@ -1403,6 +1464,69 @@ func (h *HostD3D12) saveReadbackPNG(path string) {
 		"rgbMin", fmt.Sprintf("%d,%d,%d", minR, minG, minB),
 		"rgbMax", fmt.Sprintf("%d,%d,%d", maxR, maxG, maxB),
 	)
+}
+
+func (h *HostD3D12) dumpNonBlackOffscreenRTs() {
+	if h.ReadbackBuf == 0 || h.ReadbackPtr == 0 || h.CmdAlloc == 0 || h.CmdList == 0 {
+		return
+	}
+	w, ht := int(h.Width), int(h.Height)
+	pitch := int(h.ReadbackPitch)
+	src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.ReadbackPtr))), pitch*ht)
+	checked, nonBlackRTs := 0, 0
+	for va, rt := range h.RTCache {
+		if rt == nil || rt.res == 0 || !rt.initClear || checked >= 96 {
+			continue
+		}
+		checked++
+		_ = comCall(h.CmdAlloc, 8)
+		_ = comCall(h.CmdList, 10, h.CmdAlloc, 0)
+		oldState := rt.state
+		if oldState != 0x800 {
+			br1 := d3d12ResourceBarrier{Resource: rt.res, Subresource: 0xFFFFFFFF, StateBefore: oldState, StateAfter: 0x800}
+			_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br1)))
+		}
+		dstLoc := d3d12TextureCopyLocation{
+			Resource: h.ReadbackBuf, Type: 1, Format: 28, Width: h.Width, Height: h.Height, Depth: 1, RowPitch: h.ReadbackPitch,
+		}
+		srcLoc := d3d12TextureCopyLocation{Resource: rt.res, Type: 0}
+		_ = comCall(h.CmdList, 16, uintptr(unsafe.Pointer(&dstLoc)), 0, 0, 0, uintptr(unsafe.Pointer(&srcLoc)), 0)
+		if oldState != 0x800 {
+			br2 := d3d12ResourceBarrier{Resource: rt.res, Subresource: 0xFFFFFFFF, StateBefore: 0x800, StateAfter: oldState}
+			_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br2)))
+		}
+		_ = comCall(h.CmdList, 9)
+		lists := [1]uintptr{h.CmdList}
+		_ = comCall(h.Queue, 10, 1, uintptr(unsafe.Pointer(&lists[0])))
+		h.waitGPU()
+		nb := 0
+		var maxR, maxG, maxB byte
+		for y := 0; y < ht; y += 4 {
+			row := src[y*pitch : y*pitch+w*4]
+			for x := 0; x < w*4; x += 16 {
+				r, g, b := row[x], row[x+1], row[x+2]
+				if r > 4 || g > 4 || b > 4 {
+					nb++
+				}
+				if r > maxR {
+					maxR = r
+				}
+				if g > maxG {
+					maxG = g
+				}
+				if b > maxB {
+					maxB = b
+				}
+			}
+		}
+		if nb > 0 {
+			nonBlackRTs++
+			outPath := fmt.Sprintf("%s\\astral_rt_%X.png", os.TempDir(), va)
+			h.saveReadbackPNG(outPath)
+			slog.Info("ASTRAL_RT_NONBLACK", "va", fmt.Sprintf("0x%X", va), "sampleNB", nb, "maxRGB", fmt.Sprintf("%d,%d,%d", maxR, maxG, maxB), "path", outPath)
+		}
+	}
+	slog.Info("ASTRAL_RT_SCAN", "checked", checked, "nonBlackRTs", nonBlackRTs, "totalRTs", len(h.RTCache))
 }
 
 func (h *HostD3D12) dumpDebugMessages() {

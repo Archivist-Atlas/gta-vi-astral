@@ -67,8 +67,9 @@ type HostDrawPass struct {
 	PassIndex        uint32
 	FrameNumber      uint32
 	HostPSO          uintptr
-	IsDXIL           bool   // true si HostPSO est un shader 3D DXIL SM 6.6 compilé (ne pas contourner par CopyResource)
-	IsMesh           bool   // true pour un appel DispatchMesh (ID3D12GraphicsCommandList6::DispatchMesh slot 79)
+	IsDXIL           bool // true si HostPSO est un shader 3D DXIL SM 6.6 compilé (ne pas contourner par CopyResource)
+	IsMesh           bool // true pour un appel DispatchMesh (ID3D12GraphicsCommandList6::DispatchMesh slot 79)
+	IsDepthOnly      bool   // true pour un PSO sans Pixel Shader (0 RTV + DSV D32_FLOAT)
 	MeshX            uint32
 	MeshY            uint32
 	MeshZ            uint32
@@ -87,6 +88,7 @@ type HostDrawPass struct {
 	UserData         [16]uint32
 	SRVTex           *HostTextureUpload
 	ExtraSRVs        [3]*HostTextureUpload
+	DebugPSOWhy      string
 }
 
 type hostRTEntry struct {
@@ -994,7 +996,7 @@ float4 PSMain(VSOut i) : SV_Target {
 	// Buffers dynamiques persistants UPLOAD pour VB (32 MiB), IB (16 MiB), CB (16 MiB = 1024x16 KiB) et Staging Texture (32 MiB)
 	h.UploadVB, h.UploadVBPtr, h.UploadVBGPU = h.createUploadBuffer(32 << 20)
 	h.UploadIB, h.UploadIBPtr, h.UploadIBGPU = h.createUploadBuffer(16 << 20)
-	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(16 << 20)
+	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(64 << 20)
 	h.UploadTex, h.UploadTexPtr, _ = h.createUploadBuffer(32 << 20)
 	h.initComputePipeline()
 	slog.Info("Host D3D12 Replay PSO matériel compilé (VS+PS+CS DXBC, RootCBV b0 + SRV t0x64 + UAV u0 + VB/IB)",
@@ -1257,7 +1259,7 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
 		Format:           28, // DXGI_FORMAT_R8G8B8A8_UNORM
 		SampleCount:      1,
 		Layout:           0,   // UNKNOWN
-		Flags:            0x1, // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+		Flags:            0x1 | 0x4, // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS (Compute lighting/post-process UAV)
 	}
 	var res uintptr
 	if int32(comCall(h.Device, 27,
