@@ -3,6 +3,7 @@
 package hle
 
 import (
+	"encoding/binary"
 	"fmt"
 	"log/slog"
 	"os"
@@ -161,6 +162,8 @@ type cmdListState struct {
 	rootSize    uint32
 	csRootVA    uintptr
 	csRootSize  uint32
+	gfxRootSig  uintptr
+	csRootSig   uintptr
 	gfxUserData [16]uint32
 	csUserData  [16]uint32
 	cbSlot      uint32
@@ -329,12 +332,17 @@ type d3d12xState struct {
 	fenceWaiters            map[uintptr][]fenceWaiter
 	heapBases               map[uintptr]uint64
 	heapInfos               map[uintptr]guestHeapInfo
+	// Toujours conserver le plus grand heap CBV/SRV/UAV shader-visible (le heap 3D principal)
+	// pour éviter qu'une liste de commandes HUD (4 096 descripteurs) n'écrase le heap 3D à la fin de la trame !
+	primaryBindlessBase  uintptr
+	primaryBindlessCount uint32
 	activeBindlessHeapBase  uintptr
 	activeBindlessHeapCount uint32
 	resGPUAddrs     map[uintptr]uint64
 	resDescs        map[uintptr]xgResourceDesc
 	rtvResources    map[uintptr]uintptr
 	cmdSigs         map[uintptr]cmdSigDesc
+	rootSigOffsets  map[uintptr][]uint32
 	psos            map[uintptr]*guestPSO
 	dxbcBlobs       map[[16]byte][]byte
 	gfxPSOCache     map[gfxPSOKey]compiledGfxEntry
@@ -405,6 +413,7 @@ func newD3D12XDevice() uintptr {
 		resDescs:       make(map[uintptr]xgResourceDesc),
 		rtvResources:   make(map[uintptr]uintptr),
 		cmdSigs:        make(map[uintptr]cmdSigDesc),
+		rootSigOffsets: make(map[uintptr][]uint32),
 		psos:           make(map[uintptr]*guestPSO),
 		dxbcBlobs:      make(map[[16]byte][]byte),
 		gfxPSOCache:    make(map[gfxPSOKey]compiledGfxEntry),
@@ -935,8 +944,12 @@ func newD3D12XDevice() uintptr {
 			}
 		}
 		st.mu.Lock()
-		bBase := st.activeBindlessHeapBase
-		bCount := st.activeBindlessHeapCount
+		bBase := st.primaryBindlessBase
+		bCount := st.primaryBindlessCount
+		if bBase == 0 {
+			bBase = st.activeBindlessHeapBase
+			bCount = st.activeBindlessHeapCount
+		}
 		st.mu.Unlock()
 		// Ne synchroniser le miroir Bindless que si la trame exécute un shader 3D ou Compute DXIL actif
 		// (0 overhead sur la vidéo d'intro 4K Bink2, les menus et les artworks).
@@ -950,6 +963,7 @@ func newD3D12XDevice() uintptr {
 		if bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
 			tB := time.Now()
 			gpu.SyncHostBindlessHeap(bBase, bCount, isGuestReadable)
+			gpu.SyncHostPageTable(isGuestReadable)
 			st.profBindlessNs.Add(time.Since(tB).Nanoseconds())
 		}
 		tP := time.Now()
@@ -2180,8 +2194,9 @@ func newD3D12XDevice() uintptr {
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
 			// Propage l'offset en octets dans le heap bindless vers UserData[rootIdx] pour les shaders DXIL SM 6.6
-			if st.activeBindlessHeapBase != 0 && baseDesc >= st.activeBindlessHeapBase && rootIdx < 16 {
-				ls.gfxUserData[rootIdx] = uint32(baseDesc - st.activeBindlessHeapBase)
+			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
+			if udOff < 16 {
+				ls.gfxUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, 32)
 			}
 			foundSRV := false
 			for s := uintptr(0); s < maxSlots; s++ {
@@ -2244,7 +2259,13 @@ func newD3D12XDevice() uintptr {
 				ls.cbvSlots[rootIdx].va = gpuVA
 				ls.cbvSlots[rootIdx].size = 4096
 			}
+			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
+			if udOff+1 < 16 {
+				ls.gfxUserData[udOff] = uint32(gpuVA)
+				ls.gfxUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
+			}
 			st.mu.Unlock()
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 16384)
 		}
 		if gpuTrace && c <= 8 {
 			slog.Info("GPU_TRACE SetGraphicsRootCBV", "n", c, "rootIdx", uint32(rootIdx), "gpuVA", fmt.Sprintf("0x%X", gpuVA))
@@ -2259,7 +2280,13 @@ func newD3D12XDevice() uintptr {
 			if ls.rootVA == 0 {
 				ls.rootVA = gpuVA
 			}
+			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
+			if udOff+1 < 16 {
+				ls.gfxUserData[udOff] = uint32(gpuVA)
+				ls.gfxUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
+			}
 			st.mu.Unlock()
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 65536)
 		}
 		if gpuTrace && c <= 8 {
 			slog.Info("GPU_TRACE SetGraphicsRootSRV", "n", c, "rootIdx", uint32(rootIdx), "gpuVA", fmt.Sprintf("0x%X", gpuVA))
@@ -2280,6 +2307,9 @@ func newD3D12XDevice() uintptr {
 				loc := *(*uint64)(osPtr(vp + 0))
 				sz := *(*uint32)(osPtr(vp + 8))
 				stride := *(*uint32)(osPtr(vp + 12))
+				if loc >= 0x10000 && loc < 0x800000000000 && sz > 0 {
+					gpu.RegisterHostGPUBuffer(loc, uint64(sz))
+				}
 				if slot == 0 {
 					if loc >= 0x10000 && loc < 0x800000000000 && sz > 0 && stride > 0 {
 						ls.vbVA = uintptr(loc)
@@ -2318,6 +2348,7 @@ func newD3D12XDevice() uintptr {
 				ls.ibSize = sz
 				ls.ibFormat = ibFmt
 				st.mu.Unlock()
+				gpu.RegisterHostGPUBuffer(loc, uint64(sz))
 			}
 		}
 		return 0
@@ -2442,24 +2473,39 @@ func newD3D12XDevice() uintptr {
 		st.mu.Unlock()
 		return 0
 	})
+	cbListSetCSRootSig := syscall.NewCallback(func(this, sig uintptr) uintptr {
+		listSlotHits[33].Add(1)
+		st.mu.Lock()
+		st.getListStateLocked(this).csRootSig = sig
+		st.mu.Unlock()
+		return 0
+	})
+	cbListSetGfxRootSig := syscall.NewCallback(func(this, sig uintptr) uintptr {
+		listSlotHits[34].Add(1)
+		st.mu.Lock()
+		st.getListStateLocked(this).gfxRootSig = sig
+		st.mu.Unlock()
+		return 0
+	})
 	cbListSetGfxRootConst := syscall.NewCallback(func(this, rootIdx, srcData, dstOff uintptr) uintptr {
 		listSlotHits[38].Add(1)
-		idx := uint32(rootIdx) + uint32(dstOff)
+		st.mu.Lock()
+		ls := st.getListStateLocked(this)
+		idx := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx)) + uint32(dstOff)
 		if idx < 16 {
-			st.mu.Lock()
-			st.getListStateLocked(this).gfxUserData[idx] = uint32(srcData)
-			st.mu.Unlock()
+			ls.gfxUserData[idx] = uint32(srcData)
 		}
+		st.mu.Unlock()
 		return 0
 	})
 	cbListSetGfxRootConsts := syscall.NewCallback(func(this, rootIdx, numVals, srcPtr, dstOff uintptr) uintptr {
 		listSlotHits[40].Add(1)
 		cnt := uint32(numVals)
-		base := uint32(dstOff)
 		if cnt > 0 && cnt <= 32 && srcPtr >= 0x10000 && srcPtr < 0x800000000000 && isGuestReadable(srcPtr, uint64(cnt)*4) {
 			vals := unsafe.Slice((*uint32)(osPtr(srcPtr)), cnt)
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
+			base := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx)) + uint32(dstOff)
 			for i := uint32(0); i < cnt && base+i < 16; i++ {
 				ls.gfxUserData[base+i] = vals[i]
 			}
@@ -2469,22 +2515,23 @@ func newD3D12XDevice() uintptr {
 	})
 	cbListSetCSRootConst := syscall.NewCallback(func(this, rootIdx, srcData, dstOff uintptr) uintptr {
 		listSlotHits[37].Add(1)
-		idx := uint32(rootIdx) + uint32(dstOff)
+		st.mu.Lock()
+		ls := st.getListStateLocked(this)
+		idx := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx)) + uint32(dstOff)
 		if idx < 16 {
-			st.mu.Lock()
-			st.getListStateLocked(this).csUserData[idx] = uint32(srcData)
-			st.mu.Unlock()
+			ls.csUserData[idx] = uint32(srcData)
 		}
+		st.mu.Unlock()
 		return 0
 	})
 	cbListSetCSRootConsts := syscall.NewCallback(func(this, rootIdx, numVals, srcPtr, dstOff uintptr) uintptr {
 		listSlotHits[39].Add(1)
 		cnt := uint32(numVals)
-		base := uint32(dstOff)
 		if cnt > 0 && cnt <= 32 && srcPtr >= 0x10000 && srcPtr < 0x800000000000 && isGuestReadable(srcPtr, uint64(cnt)*4) {
 			vals := unsafe.Slice((*uint32)(osPtr(srcPtr)), cnt)
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
+			base := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx)) + uint32(dstOff)
 			for i := uint32(0); i < cnt && base+i < 16; i++ {
 				ls.csUserData[base+i] = vals[i]
 			}
@@ -2497,8 +2544,9 @@ func newD3D12XDevice() uintptr {
 		if baseDesc >= 0x10000 && baseDesc < 0x800000000000 {
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
-			if st.activeBindlessHeapBase != 0 && baseDesc >= st.activeBindlessHeapBase && rootIdx < 16 {
-				ls.csUserData[rootIdx] = uint32(baseDesc - st.activeBindlessHeapBase)
+			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
+			if udOff < 16 {
+				ls.csUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, 32)
 			}
 			for s := uintptr(0); s < 8; s++ {
 				slotPtr := baseDesc + s*32
@@ -2523,7 +2571,13 @@ func newD3D12XDevice() uintptr {
 			ls := st.getListStateLocked(this)
 			ls.csRootVA = gpuVA
 			ls.csRootSize = 4096
+			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
+			if udOff+1 < 16 {
+				ls.csUserData[udOff] = uint32(gpuVA)
+				ls.csUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
+			}
 			st.mu.Unlock()
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 16384)
 		}
 		return 0
 	})
@@ -2536,7 +2590,13 @@ func newD3D12XDevice() uintptr {
 				ls.csRootVA = gpuVA
 				ls.csRootSize = 4096
 			}
+			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
+			if udOff+1 < 16 {
+				ls.csUserData[udOff] = uint32(gpuVA)
+				ls.csUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
+			}
 			st.mu.Unlock()
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 65536)
 		}
 		return 0
 	})
@@ -2669,6 +2729,10 @@ func newD3D12XDevice() uintptr {
 			if hi, ok := st.heapInfos[hObj]; ok && hi.heapType == 0 && hi.baseAddr >= 0x10000 && hi.numDescs > 0 {
 				st.activeBindlessHeapBase = hi.baseAddr
 				st.activeBindlessHeapCount = hi.numDescs
+				if hi.numDescs > st.primaryBindlessCount {
+					st.primaryBindlessBase = hi.baseAddr
+					st.primaryBindlessCount = hi.numDescs
+				}
 			}
 		}
 		st.mu.Unlock()
@@ -2684,6 +2748,8 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[20] = cbListSetTopo             // IASetPrimitiveTopology
 	cmdListSlots[25] = cbListSetPSO              // SetPipelineState
 	cmdListSlots[32] = cbListSetDescriptorHeaps  // SetDescriptorHeaps (Xbox #32 = PC #28)
+	cmdListSlots[33] = cbListSetCSRootSig        // SetComputeRootSignature (Xbox #33 = PC #29)
+	cmdListSlots[34] = cbListSetGfxRootSig       // SetGraphicsRootSignature (Xbox #34 = PC #30)
 	cmdListSlots[35] = cbListSetComputeRootTable // SetComputeRootDescriptorTable (Xbox #35 = PC #31)
 	cmdListSlots[36] = cbListSetRootTable        // SetGraphicsRootDescriptorTable (Xbox #36 = PC #32)
 	cmdListSlots[37] = cbListSetCSRootConst      // SetComputeRoot32BitConstant (Xbox #37)
@@ -2918,9 +2984,15 @@ func newD3D12XDevice() uintptr {
 				numDescs:      uint32(numDescs),
 				shaderVisible: shaderVisible,
 			}
-			if heapType == 0 && shaderVisible && numDescs >= 1024 && st.activeBindlessHeapBase == 0 {
-				st.activeBindlessHeapBase = baseAddr
-				st.activeBindlessHeapCount = uint32(numDescs)
+			if heapType == 0 && shaderVisible && numDescs >= 1024 {
+				if st.activeBindlessHeapBase == 0 {
+					st.activeBindlessHeapBase = baseAddr
+					st.activeBindlessHeapCount = uint32(numDescs)
+				}
+				if uint32(numDescs) > st.primaryBindlessCount {
+					st.primaryBindlessBase = baseAddr
+					st.primaryBindlessCount = uint32(numDescs)
+				}
 			}
 			st.mu.Unlock()
 		}
@@ -3015,6 +3087,9 @@ func newD3D12XDevice() uintptr {
 			st.resGPUAddrs[obj] = gpuVA
 			st.resDescs[obj] = desc
 			st.mu.Unlock()
+			if desc.Dimension == 1 && desc.Width > 0 && gpuVA >= 0x10000 {
+				gpu.RegisterHostGPUBuffer(gpuVA, desc.Width)
+			}
 		}
 		return obj
 	}
@@ -3470,7 +3545,21 @@ func newD3D12XDevice() uintptr {
 	})
 	cbCreateRootSig := syscall.NewCallback(func(this, nodeMask, blob, blobLen, iid, outPtr uintptr) uintptr {
 		if outPtr != 0 {
-			*(*uintptr)(osPtr(outPtr)) = newGenericChild("ID3D12RootSignatureX")
+			obj := newGenericChild("ID3D12RootSignatureX")
+			*(*uintptr)(osPtr(outPtr)) = obj
+			if blob >= 0x10000 && blobLen >= 32 && blobLen <= (1<<20) && isGuestReadable(blob, uint64(blobLen)) {
+				raw := unsafe.Slice((*byte)(osPtr(blob)), blobLen)
+				if offs := parseRTS0UserDataOffsets(raw); len(offs) > 0 {
+					st.mu.Lock()
+					st.rootSigOffsets[obj] = offs
+					nRS := len(st.rootSigOffsets)
+					st.mu.Unlock()
+					if nRS <= 6 {
+						slog.Info("ID3D12DeviceX!CreateRootSignature RTS0 parsé",
+							"sig", fmt.Sprintf("0x%X", obj), "params", len(offs), "offsets", offs)
+					}
+				}
+			}
 		}
 		return hresultOK
 	})
@@ -3939,6 +4028,9 @@ func newD3D12XDevice() uintptr {
 			}
 		}
 		writeSRV2(handle, va, uint32(d.Width), d.Height, fmtID, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
+		if d.Dimension == 1 && va >= 0x10000 && d.Width > 0 {
+			gpu.RegisterHostGPUBuffer(va, d.Width)
+		}
 		return 0
 	})
 	cbCreatePlacedSRV := syscall.NewCallback(func(this, resDescPtr, srvDescPtr, handle uintptr) uintptr {
@@ -3957,6 +4049,9 @@ func newD3D12XDevice() uintptr {
 			slog.Info("GPU_TRACE CreatePlacedSRV(Tex2D)", "n", n, "va", fmt.Sprintf("0x%X", va), "w", d.Width, "h", d.Height, "fmt", d.Format, "layout", fmt.Sprintf("0x%X", d.Layout))
 		}
 		writeSRV2(handle, va, uint32(d.Width), d.Height, d.Format, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
+		if d.Dimension == 1 && va >= 0x10000 && d.Width > 0 {
+			gpu.RegisterHostGPUBuffer(va, d.Width)
+		}
 		return 0
 	})
 	cbCreateUAV := syscall.NewCallback(func(this, res, counter, descPtr, handle uintptr) uintptr {
@@ -3981,6 +4076,11 @@ func newD3D12XDevice() uintptr {
 			*(*uint32)(osPtr(handle + 0)) = 0x43425631 // "CBV1"
 			if descPtr >= 0x10000 {
 				copy(unsafe.Slice((*byte)(osPtr(handle+8)), 16), unsafe.Slice((*byte)(osPtr(descPtr)), 16))
+				va := *(*uint64)(osPtr(descPtr))
+				sz := *(*uint32)(osPtr(descPtr + 8))
+				if va >= 0x10000 && sz > 0 {
+					gpu.RegisterHostGPUBuffer(va, uint64(sz))
+				}
 			}
 		}
 		return 0
@@ -4142,4 +4242,75 @@ func newD3D12XDevice() uintptr {
 
 	slog.Debug("ID3D12DeviceX initialisé (en-tête 0x58, out_of_line=1, 160 slots)")
 	return st.deviceObj
+}
+
+func (st *d3d12xState) rootParamOffLocked(rootSig uintptr, rootIdx uint32) uint32 {
+	if rootSig != 0 {
+		if offs, ok := st.rootSigOffsets[rootSig]; ok && int(rootIdx) < len(offs) {
+			return offs[rootIdx]
+		}
+	}
+	return rootIdx
+}
+
+// parseRTS0UserDataOffsets extrait l'offset dword UserData de chaque paramètre racine depuis un blob DXBC RTS0.
+// Format DXBC standard : en-tête 32B -> table d'offsets de parties -> partie "RTS0" ->
+// { version u32, numParams u32, paramsOff u32, ... } -> entrées 12B { type u32, vis u32, payloadOff u32 }.
+func parseRTS0UserDataOffsets(blob []byte) []uint32 {
+	if len(blob) < 36 || string(blob[0:4]) != "DXBC" {
+		return nil
+	}
+	numParts := binary.LittleEndian.Uint32(blob[28:32])
+	if numParts == 0 || numParts > 64 || 32+int(numParts)*4 > len(blob) {
+		return nil
+	}
+	var rts []byte
+	for i := uint32(0); i < numParts; i++ {
+		pOff := int(binary.LittleEndian.Uint32(blob[32+i*4 : 36+i*4]))
+		if pOff < 0 || pOff+8 > len(blob) {
+			continue
+		}
+		if string(blob[pOff:pOff+4]) == "RTS0" {
+			pLen := int(binary.LittleEndian.Uint32(blob[pOff+4 : pOff+8]))
+			if pOff+8+pLen <= len(blob) {
+				rts = blob[pOff+8 : pOff+8+pLen]
+			}
+			break
+		}
+	}
+	if len(rts) < 12 {
+		return nil
+	}
+	numParams := binary.LittleEndian.Uint32(rts[4:8])
+	paramsOff := binary.LittleEndian.Uint32(rts[8:12])
+	if numParams == 0 || numParams > 64 || uint64(paramsOff)+uint64(numParams)*12 > uint64(len(rts)) {
+		return nil
+	}
+	offs := make([]uint32, numParams)
+	cur := uint32(0)
+	for i := uint32(0); i < numParams; i++ {
+		offs[i] = cur
+		e := paramsOff + i*12
+		pType := binary.LittleEndian.Uint32(rts[e : e+4])
+		pPay := binary.LittleEndian.Uint32(rts[e+8 : e+12])
+		switch pType {
+		case 0: // D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE -> 1 dword
+			cur += 1
+		case 1: // D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS -> Num32BitValues dwords
+			if uint64(pPay)+12 <= uint64(len(rts)) {
+				n := binary.LittleEndian.Uint32(rts[pPay+8 : pPay+12])
+				if n == 0 {
+					n = 1
+				}
+				cur += n
+			} else {
+				cur += 1
+			}
+		case 2, 3, 4: // CBV / SRV / UAV (pointeur GPU 64-bit) -> 2 dwords
+			cur += 2
+		default:
+			cur += 1
+		}
+	}
+	return offs
 }

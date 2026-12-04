@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -220,6 +221,10 @@ func startWaveOutLoop() {
 // StartLoadingAudio initialise et lance (si enabled=true) la musique de chargement en boucle.
 // onToggle est appelé à chaque bascule utilisateur pour persister le choix dans astral.toml.
 func StartLoadingAudio(enabled bool, onToggle func(bool)) {
+	if os.Getenv("ASTRAL_MUTE") == "1" {
+		loadingAudioEnabled.Store(false)
+		return
+	}
 	loadingAudioMu.Lock()
 	loadingAudioOnToggle = onToggle
 	loadingAudioMu.Unlock()

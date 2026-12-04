@@ -176,16 +176,17 @@ func TestEmitDXILGraphicsVertexIDUserDataInt64HardwareD3D12(t *testing.T) {
 		_pad2             uint32
 	}
 	srvRange := descRange{RangeType: 0, NumDescriptors: 4, BaseShaderRegister: 0, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0xFFFFFFFF}
-	params := [3]rootParam{
+	params := [4]rootParam{
 		{ParamType: 2, Data0: 0, Vis: 1}, // CBV b0 VS
 		{ParamType: 2, Data0: 1, Vis: 5}, // CBV b1 PS
 		{ParamType: 0, Data0: 1, Data1: uint64(uintptr(unsafe.Pointer(&srvRange))), Vis: 5}, // SRV table t0..t3 PS
+		{ParamType: 3, Data0: uint64(0) | (uint64(2) << 32), Vis: 0},                       // Root SRV t0, space 2 (Page Table 2 niveaux)
 	}
 	sampler := staticSampler{
 		Filter: 0x15, AddressU: 3, AddressV: 3, AddressW: 3, MaxAnisotropy: 1, ComparisonFunc: 8, MaxLOD: 3.4028235e+38, ShaderRegister: 0, ShaderVisibility: 5,
 	}
 	desc := rsDesc{
-		NumParameters:     3,
+		NumParameters:     4,
 		Parameters:        uintptr(unsafe.Pointer(&params[0])),
 		NumStaticSamplers: 1,
 		StaticSamplers:    uintptr(unsafe.Pointer(&sampler)),

@@ -5,19 +5,67 @@ package gpu
 import (
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 	"unsafe"
 )
 
 const (
-	// BindlessMaxSlots réserve les 49 152 premiers emplacements du SRVHeap hôte (sur 65 536)
-	// pour un miroir 1:1 direct du heap shader-visible invité (ResourceDescriptorHeap[slot] sans décalage).
-	BindlessMaxSlots   uint32 = 49152
-	DefaultNullSRVSlot uint32 = 49152
-	FirstCacheSRVSlot  uint32 = 49153
+	// TotalSRVHeapSlots utilise la capacité standard D3D12 Tier 2/3 (1 000 000 descripteurs)
+	// pour supporter 1:1 le heap Bindless complet de GTA VI (slots 0..949 999, ex. 338 092 / 643 030).
+	TotalSRVHeapSlots  uint32 = 1000000
+	BindlessMaxSlots   uint32 = 950000
+	DefaultNullSRVSlot uint32 = 960000
+	FirstCacheSRVSlot  uint32 = 960001
 
 	bindlessBufCap uint64 = 64 << 20 // 64 MiB ring buffer UPLOAD par trame pour CBV/Buffer SRV bindless
 )
+
+type bindlessTableReq struct {
+	baseDesc uintptr
+	hostSlot uint32
+	count    uint32
+}
+
+var (
+	bindlessTouchMu      sync.Mutex
+	bindlessTableMap     = make(map[uintptr]uint32, 4096)
+	bindlessNextDynSlot  uint32 = 4096 // Slots 0..4095 = miroir direct du heap principal ; 4096..949999 = tables multi-heaps
+	bindlessPendingTables []bindlessTableReq
+)
+
+// AllocHostBindlessTable alloue un slot hôte stable (dans 4096..949 999) pour n'importe quelle table
+// de descripteurs invitée (quel que soit son heap d'origine) et planifie son miroir immédiat.
+// Retourne l'offset en octets (hostSlot << 5) à injecter dans UserData[udOff].
+func AllocHostBindlessTable(baseDesc uintptr, count uint32) uint32 {
+	if baseDesc < 0x10000 || count == 0 {
+		return 0
+	}
+	if count > 32 {
+		count = 32
+	}
+	bindlessTouchMu.Lock()
+	slot, ok := bindlessTableMap[baseDesc]
+	if !ok {
+		if bindlessNextDynSlot+count >= BindlessMaxSlots {
+			// Recyclage propre du ring dynamique si saturé
+			clear(bindlessTableMap)
+			bindlessNextDynSlot = 4096
+		}
+		slot = bindlessNextDynSlot
+		bindlessNextDynSlot += count
+		bindlessTableMap[baseDesc] = slot
+	}
+	if len(bindlessPendingTables) < 8192 {
+		bindlessPendingTables = append(bindlessPendingTables, bindlessTableReq{
+			baseDesc: baseDesc,
+			hostSlot: slot,
+			count:    count,
+		})
+	}
+	bindlessTouchMu.Unlock()
+	return slot << 5
+}
 
 type d3d12BufferSRVDesc struct {
 	Format                  uint32
@@ -229,22 +277,30 @@ type d3d12Tex2DUAVDesc struct {
 		return true
 	}
 
-	// Parcours rapide en mémoire contiguë (zéro VirtualQuery par page) avec budget temps strict 4 ms/trame
-	for slot := uint32(0); slot < numDescs && dirtyCount < maxUpdatesPerFrame; slot++ {
-		if slot&255 == 0 && slot > 0 && time.Since(tStart) > 4*time.Millisecond {
-			break
+	// 1. Draine les tables multi-heaps activement liées (SetGraphicsRootDescriptorTable / SetComputeRootDescriptorTable)
+	// et les copie directement à leur slot hôte dédié (4096..949 999), quel que soit le heap invité d'origine !
+	bindlessTouchMu.Lock()
+	pendingTables := bindlessPendingTables
+	bindlessPendingTables = nil
+	bindlessTouchMu.Unlock()
+
+	mirrorDescAt := func(slot uint32, p uintptr) {
+		if slot >= BindlessMaxSlots || p < 0x10000 {
+			return
 		}
-		p := guestHeapBase + uintptr(slot)*32
+		if !checkReadableCached(uint64(p), 32) {
+			return
+		}
 		q := unsafe.Slice((*uint64)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), 4)
 		if q[0] == 0 && q[1] == 0 && q[2] == 0 && q[3] == 0 {
-			continue
+			return
 		}
 		hash := q[0] ^ (q[1] * 0x9e3779b97f4a7c15) ^ (q[2] * 0xbf58476d1ce4e5b9) ^ (q[3] * 0x94d049bb133111eb)
 		if hash == 0 {
 			hash = 1
 		}
 		if h.BindlessHashes[slot] == hash {
-			continue
+			return
 		}
 		w := unsafe.Slice((*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), 8)
 		magic := w[0]
@@ -292,15 +348,16 @@ type d3d12Tex2DUAVDesc struct {
 				mirroredUAV++
 				dirtyCount++
 			} else if writeRawUAV(slot) {
-				h.BindlessHashes[slot] = hash
+				if va == 0 {
+					h.BindlessHashes[slot] = hash
+				} else {
+					h.BindlessHashes[slot] = hash ^ 1
+				}
 				mirroredUAV++
 				dirtyCount++
 			}
 
 		default:
-			// Décodage matériel des descripteurs RDNA2 copiés par memcpy CPU brut :
-			// - T# (Image Resource Descriptor, 8 dwords) : WORD3[31:28] >= 8
-			// - V# (Buffer Resource Descriptor, 4 dwords) : WORD3[31:30] == 0, DATA_FORMAT != 0, VA >= 256 MiB
 			typeHi4 := w[3] >> 28
 			if typeHi4 >= 8 && (w[0]|w[1]) != 0 {
 				va := (uint64(w[0]) | (uint64(w[1]&0xFF) << 32)) << 8
@@ -331,6 +388,27 @@ type d3d12Tex2DUAVDesc struct {
 				h.BindlessHashes[slot] = hash
 			}
 		}
+	}
+
+	for _, tr := range pendingTables {
+		if dirtyCount >= maxUpdatesPerFrame || time.Since(tStart) > 4*time.Millisecond {
+			break
+		}
+		for s := uint32(0); s < tr.count && dirtyCount < maxUpdatesPerFrame; s++ {
+			mirrorDescAt(tr.hostSlot+s, tr.baseDesc+uintptr(s)*32)
+		}
+	}
+
+	// 2. Balayage rapide des 4 096 premiers slots du heap principal
+	lowLimit := numDescs
+	if lowLimit > 4096 {
+		lowLimit = 4096
+	}
+	for slot := uint32(0); slot < lowLimit && dirtyCount < maxUpdatesPerFrame; slot++ {
+		if slot&255 == 0 && slot > 0 && time.Since(tStart) > 4*time.Millisecond {
+			break
+		}
+		mirrorDescAt(slot, guestHeapBase+uintptr(slot)*32)
 	}
 
 	if dirtyCount > 0 && !h.bindlessLogged {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -524,8 +525,12 @@ func bindAcpHal(t *LiveTable) {
 								binary.LittleEndian.PutUint32(outBytes[rightBase+i*4:], r)
 							}
 						} else {
-							for i, sample := range kept {
-								binary.LittleEndian.PutUint32(outBytes[i*4:], math.Float32bits(float32(sample)*inv32768))
+							if os.Getenv("ASTRAL_MUTE") == "1" {
+								clear(outBytes[:len(kept)*4])
+							} else {
+								for i, sample := range kept {
+									binary.LittleEndian.PutUint32(outBytes[i*4:], math.Float32bits(float32(sample)*inv32768))
+								}
 							}
 						}
 					}

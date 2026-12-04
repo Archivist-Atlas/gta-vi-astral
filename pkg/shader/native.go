@@ -100,6 +100,7 @@ type NativeProgram struct {
 	VGPRs          uint16
 	SGPRs          uint16
 	LDSBytes       uint32
+	ComputeRsrc2   uint32
 	ThreadGroup    [3]uint32
 	Layout         []RootParam
 	UsedResources  []UsedResource
@@ -297,8 +298,12 @@ func parseFSSMRecord(payload []byte, recOff int, stage HwStage) (NativeProgram, 
 		}
 	}
 
-	// Taille de thread-group pour les compute shaders (record + 0x54 + 0x28)
+	// COMPUTE_PGM_RSRC2 (+0x24) et taille de thread-group (+0x28) pour les compute shaders
 	if stage == StageCS {
+		rsrc2Off := recOff + fssmRecordSize + 0x24
+		if rsrc2Off+4 <= len(payload) {
+			prog.ComputeRsrc2 = binary.LittleEndian.Uint32(payload[rsrc2Off : rsrc2Off+4])
+		}
 		tgOff := recOff + fssmRecordSize + 0x28
 		if tgOff+12 <= len(payload) {
 			prog.ThreadGroup = [3]uint32{

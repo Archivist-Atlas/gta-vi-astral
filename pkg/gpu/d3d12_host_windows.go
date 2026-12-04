@@ -155,6 +155,17 @@ type HostD3D12 struct {
 	bindlessValidBytes uint64
 	BindlessHashes     []uint64
 	bindlessLogged     bool
+	PageTableBuf       uintptr
+	PageTablePtr       uintptr
+	PageTableGPU       uint64
+	PagePoolBuf        uintptr
+	PagePoolPtr        uintptr
+	PagePoolGPU        uint64
+	PagePoolOff        uint64
+	PageNextBlk        uint32
+	PageNextView       uint32
+	PageBufs           map[uint64]*pageBufEntry
+	pageTableLogged    bool
 	NextSRVSlot       uint32
 	NextRTVSlot     uint32
 	TexCache        map[uint64]*hostTexEntry
@@ -165,10 +176,12 @@ type HostD3D12 struct {
 	ReadbackPitch   uint32
 	introFrameCount uint32
 	scene3DCount    uint32
-	live3DCount     uint32
-	lastSnap3D      uint32
-	pending3DSnap   bool
-	pending3DIsLive bool
+	live3DCount      uint32
+	world3DCount     uint32
+	lastSnap3D       uint32
+	pending3DSnap    bool
+	pending3DIsLive  bool
+	pending3DIsWorld bool
 	introReached    bool
 	introLogged     bool
 	yuvFrameCount   uint32
@@ -693,6 +706,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				}
 				_ = comCall(h.CmdList, 29, h.ComputeRootSig)            // SetComputeRootSignature
 				_ = comCall(h.CmdList, 41, 1, uintptr(h.ComputeUAVGPU)) // SetComputeRootUnorderedAccessView(param=1, u0)
+				if h.PageTableGPU != 0 {
+					_ = comCall(h.CmdList, 39, 6, uintptr(h.PageTableGPU)) // SetComputeRootShaderResourceView(param=6, t0 space 2)
+				}
 				if h.NullSRVGPU != 0 {
 					_ = comCall(h.CmdList, 31, 2, h.NullSRVGPU) // SetComputeRootDescriptorTable(t0)
 					_ = comCall(h.CmdList, 31, 3, h.NullSRVGPU) // SetComputeRootDescriptorTable(t1)
@@ -761,6 +777,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 				}
 				_ = comCall(h.CmdList, 30, h.ReplayRootSig) // SetGraphicsRootSignature
+				if h.PageTableGPU != 0 {
+					_ = comCall(h.CmdList, 40, 6, uintptr(h.PageTableGPU)) // SetGraphicsRootShaderResourceView(param=6, t0 space 2)
+				}
 				if h.NullSRVGPU != 0 {
 					_ = comCall(h.CmdList, 32, 1, h.NullSRVGPU) // t0
 					_ = comCall(h.CmdList, 32, 3, h.NullSRVGPU) // t1
@@ -1321,13 +1340,21 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			wantSnap := false
 			h.pending3DSnap = false
 			h.pending3DIsLive = false
+			h.pending3DIsWorld = false
 			dumpSnap := os.Getenv("ASTRAL_DUMP_FRAME") == "1"
 			snap3D := os.Getenv("ASTRAL_3D_SCREENSHOT") == "1"
 			if snap3D && len(draws) >= 80 && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 {
 				h.scene3DCount++
 				if !yuvRenderedThisFrame {
 					h.live3DCount++
-					if h.live3DCount == 1 || h.live3DCount == 10 || h.live3DCount == 30 {
+					if len(draws) >= 200 {
+						h.world3DCount++
+						if h.world3DCount == 5 || h.world3DCount == 25 {
+							h.pending3DSnap = true
+							h.pending3DIsWorld = true
+							h.lastSnap3D = h.world3DCount
+						}
+					} else if h.live3DCount == 1 || h.live3DCount == 10 || h.live3DCount == 30 {
 						h.pending3DSnap = true
 						h.pending3DIsLive = true
 						h.lastSnap3D = h.live3DCount
@@ -1391,12 +1418,50 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 		if h.pending3DSnap && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 {
 			h.pending3DSnap = false
 			prefix := "astral_3d_snap"
-			if h.pending3DIsLive {
+			if h.pending3DIsWorld {
+				prefix = "astral_3d_world"
+			} else if h.pending3DIsLive {
 				prefix = "astral_3d_live"
 			}
 			h.saveReadbackPNG(fmt.Sprintf("%s\\%s_%d.png", os.TempDir(), prefix, h.lastSnap3D))
-			if h.pending3DIsLive && h.lastSnap3D == 10 {
+			if (h.pending3DIsLive && h.lastSnap3D == 10) || (h.pending3DIsWorld && h.lastSnap3D == 5) {
 				h.dumpNonBlackOffscreenRTs()
+			}
+			if h.pending3DIsWorld && h.lastSnap3D == 5 {
+				activeCS := 0
+				for _, cs := range dispatches {
+					if cs.HostPSO != 0 {
+						activeCS++
+					}
+				}
+				meshDraws := 0
+				var firstMeshTgt uint64
+				var firstMeshUD [8]uint32
+				for _, d := range draws {
+					if d.IsMesh && d.HostPSO != 0 {
+						if meshDraws == 0 {
+							firstMeshTgt = d.TargetVA
+							copy(firstMeshUD[:], d.UserData[:8])
+						}
+						meshDraws++
+					}
+				}
+				slog.Info("ASTRAL_WORLD_SUMMARY",
+					"draws", len(draws), "meshDraws", meshDraws, "dispatches", len(dispatches), "activeCS", activeCS,
+					"presentVA", fmt.Sprintf("0x%X", presentVA),
+					"firstMeshTgt", fmt.Sprintf("0x%X", firstMeshTgt),
+					"firstMeshUD", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
+						firstMeshUD[0], firstMeshUD[1], firstMeshUD[2], firstMeshUD[3],
+						firstMeshUD[4], firstMeshUD[5], firstMeshUD[6], firstMeshUD[7]),
+					"ptPages", h.PageNextView, "ptPending", len(h.PageBufs), "ptBlks", h.PageNextBlk-1)
+				start := len(draws) - 12
+				if start < 0 {
+					start = 0
+				}
+				for i := start; i < len(draws); i++ {
+					d := draws[i]
+					slog.Info("ASTRAL_WORLD_DRAW", "i", i, "pso", fmt.Sprintf("0x%X", d.HostPSO), "mesh", d.IsMesh, "tgt", fmt.Sprintf("0x%X", d.TargetVA), "srv0", fmt.Sprintf("0x%X", d.SRVGuestVA), "srv1", fmt.Sprintf("0x%X", d.ExtraSRVGuestVAs[0]), "cnt", d.VertexCount)
+				}
 			}
 		} else if os.Getenv("ASTRAL_DUMP_FRAME") == "1" && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 && (h.introFrameCount == 1 || h.introFrameCount == 90) && h.introReached {
 			h.saveReadbackPNG(fmt.Sprintf("%s\\astral_intro_%d.png", os.TempDir(), h.introFrameCount))

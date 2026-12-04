@@ -19,7 +19,7 @@ func TestBindlessCreateViewsOnWindowsD3D12(t *testing.T) {
 	defer comCall(dev, 2)
 
 	h := &HostD3D12{Device: dev}
-	srvHeapDesc := d3d12DescriptorHeapDesc{Type: 0, NumDescriptors: 65536, Flags: 1}
+	srvHeapDesc := d3d12DescriptorHeapDesc{Type: 0, NumDescriptors: TotalSRVHeapSlots, Flags: 1}
 	hr = comCall(dev, 14, uintptr(unsafe.Pointer(&srvHeapDesc)), uintptr(unsafe.Pointer(&guidID3D12DescriptorHeap[0])), uintptr(unsafe.Pointer(&h.SRVHeap)))
 	if int32(hr) < 0 || h.SRVHeap == 0 {
 		t.Fatalf("CreateDescriptorHeap échoué: 0x%08X", uint32(hr))

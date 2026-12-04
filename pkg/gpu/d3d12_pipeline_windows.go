@@ -69,7 +69,7 @@ type HostDrawPass struct {
 	HostPSO          uintptr
 	IsDXIL           bool // true si HostPSO est un shader 3D DXIL SM 6.6 compilé (ne pas contourner par CopyResource)
 	IsMesh           bool // true pour un appel DispatchMesh (ID3D12GraphicsCommandList6::DispatchMesh slot 79)
-	IsDepthOnly      bool   // true pour un PSO sans Pixel Shader (0 RTV + DSV D32_FLOAT)
+	IsDepthOnly      bool // true pour un PSO sans Pixel Shader (0 RTV + DSV D32_FLOAT)
 	MeshX            uint32
 	MeshY            uint32
 	MeshZ            uint32
@@ -799,7 +799,8 @@ func (h *HostD3D12) initReplayPipeline() {
 	}
 
 	// Param 0 : Root CBV b0 (VS/CS), Param 1 : SRV t0, Param 2 : Root CBV b1 (PS),
-	// Params 3..5 : SRV t1..t3 (textures multi-plans YUV / UI / dither)
+	// Params 3..5 : SRV t1..t3 (textures multi-plans YUV / UI / dither),
+	// Param 6 : Root SRV t0, space 2 (Table de Pages GPU 2 niveaux pour pointeurs 64-bit invités)
 	var srvRanges [4]d3d12DescriptorRange
 	for i := uint32(0); i < 4; i++ {
 		srvRanges[i] = d3d12DescriptorRange{
@@ -810,13 +811,14 @@ func (h *HostD3D12) initReplayPipeline() {
 			OffsetInDescriptorsFromTableStart: 0,
 		}
 	}
-	params := [6]d3d12RootParameter{
+	params := [7]d3d12RootParameter{
 		{ParameterType: 2 /* CBV */, Union0: 0 /* b0 */, ShaderVisibility: 0},
 		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&srvRanges[0]))), ShaderVisibility: 0},
 		{ParameterType: 2 /* CBV */, Union0: 1 /* b1 */, ShaderVisibility: 0},
 		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&srvRanges[1]))), ShaderVisibility: 0},
 		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&srvRanges[2]))), ShaderVisibility: 0},
 		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&srvRanges[3]))), ShaderVisibility: 0},
+		{ParameterType: 3 /* SRV */, Union0: uint64(0) | (uint64(2) << 32) /* t0, space 2 */, ShaderVisibility: 0},
 	}
 	sampler := d3d12StaticSamplerDesc{
 		Filter:           0x15, // MIN_MAG_MIP_LINEAR
@@ -831,7 +833,7 @@ func (h *HostD3D12) initReplayPipeline() {
 		ShaderVisibility: 0, // ALL
 	}
 	rsDesc := d3d12RootSignatureDesc{
-		NumParameters:     6,
+		NumParameters:     7,
 		Parameters:        uintptr(unsafe.Pointer(&params[0])),
 		NumStaticSamplers: 1,
 		StaticSamplers:    uintptr(unsafe.Pointer(&sampler)),
@@ -876,8 +878,8 @@ func (h *HostD3D12) initReplayPipeline() {
 	}
 	h.ReplayRootSig = rootSig
 
-	// Heap SRV shader-visible (65 536 descripteurs SM 6.6 Bindless : slot 0 = null-descriptor par défaut)
-	srvHeapDesc := d3d12DescriptorHeapDesc{Type: 0 /* CBV_SRV_UAV */, NumDescriptors: 65536, Flags: 1 /* SHADER_VISIBLE */}
+	// Heap SRV shader-visible (1 000 000 descripteurs Tier 2/3 SM 6.6 Bindless)
+	srvHeapDesc := d3d12DescriptorHeapDesc{Type: 0 /* CBV_SRV_UAV */, NumDescriptors: TotalSRVHeapSlots, Flags: 1 /* SHADER_VISIBLE */}
 	if int32(comCall(h.Device, 14, uintptr(unsafe.Pointer(&srvHeapDesc)), uintptr(unsafe.Pointer(&guidID3D12DescriptorHeap[0])), uintptr(unsafe.Pointer(&h.SRVHeap)))) >= 0 && h.SRVHeap != 0 {
 		var cpuStart, gpuStart uintptr
 		retCPU := comCall(h.SRVHeap, 9, uintptr(unsafe.Pointer(&cpuStart)))  // GetCPUDescriptorHandleForHeapStart
@@ -907,6 +909,7 @@ func (h *HostD3D12) initReplayPipeline() {
 		_ = comCall(h.Device, 18, 0, uintptr(unsafe.Pointer(&srvDesc)), cpuStart)
 		_ = comCall(h.Device, 18, 0, uintptr(unsafe.Pointer(&srvDesc)), cpuStart+uintptr(DefaultNullSRVSlot)*h.SRVStride)
 		h.initBindlessMirror()
+	h.initPageTable()
 	}
 
 	// Heap Sampler shader-visible (64 samplers : slot 0 = linéaire clamp pour SamplerDescriptorHeap[0] SM 6.6)
@@ -996,7 +999,7 @@ float4 PSMain(VSOut i) : SV_Target {
 	// Buffers dynamiques persistants UPLOAD pour VB (32 MiB), IB (16 MiB), CB (16 MiB = 1024x16 KiB) et Staging Texture (32 MiB)
 	h.UploadVB, h.UploadVBPtr, h.UploadVBGPU = h.createUploadBuffer(32 << 20)
 	h.UploadIB, h.UploadIBPtr, h.UploadIBGPU = h.createUploadBuffer(16 << 20)
-	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(64 << 20)
+	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(16 << 20)
 	h.UploadTex, h.UploadTexPtr, _ = h.createUploadBuffer(32 << 20)
 	h.initComputePipeline()
 	slog.Info("Host D3D12 Replay PSO matériel compilé (VS+PS+CS DXBC, RootCBV b0 + SRV t0x64 + UAV u0 + VB/IB)",
@@ -1015,13 +1018,14 @@ func (h *HostD3D12) initComputePipeline() {
 		{RangeType: 0 /* SRV */, NumDescriptors: 1, BaseShaderRegister: 2, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0},
 		{RangeType: 0 /* SRV */, NumDescriptors: 1, BaseShaderRegister: 3, RegisterSpace: 0, OffsetInDescriptorsFromTableStart: 0},
 	}
-	params := [6]d3d12RootParameter{
+	params := [7]d3d12RootParameter{
 		{ParameterType: 2 /* CBV */, Union0: 0, ShaderVisibility: 0},
 		{ParameterType: 4 /* UAV */, Union0: 0, ShaderVisibility: 0},
 		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&ranges[0]))), ShaderVisibility: 0},
 		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&ranges[1]))), ShaderVisibility: 0},
 		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&ranges[2]))), ShaderVisibility: 0},
 		{ParameterType: 0 /* TABLE */, Union0: 1, Union1: uint64(uintptr(unsafe.Pointer(&ranges[3]))), ShaderVisibility: 0},
+		{ParameterType: 3 /* SRV */, Union0: uint64(0) | (uint64(2) << 32) /* t0, space 2 */, ShaderVisibility: 0},
 	}
 	staticSamp := d3d12StaticSamplerDesc{
 		Filter:         0x15, // MIN_MAG_MIP_LINEAR
@@ -1033,7 +1037,7 @@ func (h *HostD3D12) initComputePipeline() {
 		MaxLOD:         3.402823466e+38,
 	}
 	rsDesc := d3d12RootSignatureDesc{
-		NumParameters:     6,
+		NumParameters:     7,
 		Parameters:        uintptr(unsafe.Pointer(&params[0])),
 		NumStaticSamplers: 1,
 		StaticSamplers:    uintptr(unsafe.Pointer(&staticSamp)),
@@ -1164,7 +1168,7 @@ func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 		}
 		return e.srvGPU
 	}
-	if h.NextSRVSlot >= 65536 {
+	if h.NextSRVSlot >= TotalSRVHeapSlots {
 		return h.NullSRVGPU
 	}
 	bw := (tx.Width + block - 1) / block
@@ -1246,7 +1250,7 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
 	if e, ok := h.RTCache[guestVA]; ok {
 		return e
 	}
-	if h.NextRTVSlot >= 256 || h.NextSRVSlot >= 65536 {
+	if h.NextRTVSlot >= 256 || h.NextSRVSlot >= TotalSRVHeapSlots {
 		return nil
 	}
 	heapProps := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
@@ -1259,7 +1263,7 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
 		Format:           28, // DXGI_FORMAT_R8G8B8A8_UNORM
 		SampleCount:      1,
 		Layout:           0,   // UNKNOWN
-		Flags:            0x1 | 0x4, // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS (Compute lighting/post-process UAV)
+		Flags:            0x1 | 0x4, // D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS
 	}
 	var res uintptr
 	if int32(comCall(h.Device, 27,

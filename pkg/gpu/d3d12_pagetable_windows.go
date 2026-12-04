@@ -1,0 +1,285 @@
+//go:build windows
+
+package gpu
+
+import (
+	"log/slog"
+	"sync"
+	"time"
+	"unsafe"
+)
+
+const (
+	// PageTableFirstSRVSlot réserve les 8 192 slots 950000..958191 du SRVHeap hôte (512 Mio)
+	// pour les pages 64 KiB (ByteAddressBuffer RAW) de la Table de Pages GPU 2 niveaux (t0, space 2).
+	PageTableFirstSRVSlot uint32 = 950000
+	PageTableMaxViews     uint32 = 8192
+
+	pageTablePageSize uint64 = 65536                  // 64 KiB par page (alignement matériel Xbox Series / D3D12)
+	pageTableL1Bytes  uint64 = 4096 * 4               // 16 KiB (4096 régions de 256 MiB = 1 TiB / 40-bit VA)
+	pageTableMaxBlks  uint32 = 512                    // Bloc 0 = nul, Blocs 1..511 = régions actives
+	pageTableBlkBytes uint64 = 4096 * 8               // 32 KiB par bloc L2 (4096 pages 64 KiB * {view u32, startLo u32})
+	pageTableBufBytes uint64 = pageTableL1Bytes + uint64(pageTableMaxBlks)*pageTableBlkBytes
+	pagePoolBufBytes  uint64 = uint64(PageTableMaxViews) * pageTablePageSize // 256 MiB = 4 096 pages de 64 KiB (1:1)
+)
+
+type pageBufEntry struct {
+	pageKey  uint64 // guestVA >> 16
+	guestVA  uint64 // aligné 64 KiB (pageKey << 16)
+	poolOff  uint64
+	srvSlot  uint32
+	mapped   bool
+	priority bool
+	lastHash uint64
+}
+
+var (
+	ptRegMu      sync.Mutex
+	ptPendingReg []struct {
+		va       uint64
+		size     uint64
+		priority bool
+	}
+)
+
+// RegisterHostGPUBuffer enregistre les pages 64 KiB d'un buffer GPU invité (allocation arrière-plan).
+func RegisterHostGPUBuffer(guestVA, size uint64) {
+	if guestVA < 0x10000 || guestVA >= 0x10000000000 || size == 0 {
+		return
+	}
+	ptRegMu.Lock()
+	if len(ptPendingReg) < 16384 {
+		ptPendingReg = append(ptPendingReg, struct {
+			va       uint64
+			size     uint64
+			priority bool
+		}{va: guestVA, size: size})
+	}
+	ptRegMu.Unlock()
+}
+
+// RegisterHostGPUBufferPriority enregistre en priorité haute les buffers activement liés dans la trame
+// (RootCBV, RootSRV, VB, IB) afin qu'ils ne soient jamais évincés ni bloqués par les allocations de démarrage.
+func RegisterHostGPUBufferPriority(guestVA, size uint64) {
+	if guestVA < 0x10000 || guestVA >= 0x10000000000 || size == 0 {
+		return
+	}
+	ptRegMu.Lock()
+	if len(ptPendingReg) < 16384 {
+		ptPendingReg = append(ptPendingReg, struct {
+			va       uint64
+			size     uint64
+			priority bool
+		}{va: guestVA, size: size, priority: true})
+	}
+	ptRegMu.Unlock()
+}
+
+// SyncHostPageTable synchronise la Table de Pages GPU 2 niveaux (t0, space 2) et le pool mémoire invité.
+func SyncHostPageTable(isReadable func(uintptr, uint64) bool) {
+	hostMu.Lock()
+	h := hostInstance
+	hostMu.Unlock()
+	if h == nil || !h.Ready || isReadable == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.syncPageTableLocked(isReadable)
+}
+
+func (h *HostD3D12) initPageTable() {
+	if h.Device == 0 || h.SRVHeap == 0 {
+		return
+	}
+	h.PageTableBuf, h.PageTablePtr, h.PageTableGPU = h.createUploadBuffer(pageTableBufBytes)
+	h.PagePoolBuf, h.PagePoolPtr, h.PagePoolGPU = h.createUploadBuffer(pagePoolBufBytes)
+	if h.PageTableBuf == 0 || h.PageTablePtr == 0 || h.PagePoolBuf == 0 || h.PagePoolPtr == 0 {
+		slog.Warn("Host D3D12 Table de Pages GPU 2 niveaux non initialisée")
+		return
+	}
+	// Initialise L1 à 0 (pointe vers Bloc 0) et pré-remplit Bloc 0 avec {DefaultNullSRVSlot, 0}
+	// afin que toute lecture sur une adresse non mappée retourne 0 sans jamais provoquer de fault GPU.
+	ptU32 := unsafe.Slice((*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&h.PageTablePtr))), pageTableBufBytes/4)
+	clear(ptU32[:4096])
+	blk0Start := pageTableL1Bytes / 4
+	for i := uint64(0); i < 4096; i++ {
+		ptU32[blk0Start+i*2] = DefaultNullSRVSlot
+		ptU32[blk0Start+i*2+1] = 0
+	}
+	h.PageNextBlk = 1
+	h.PageNextView = 0
+	h.PagePoolOff = 0
+	h.PageBufs = make(map[uint64]*pageBufEntry, 2048)
+	slog.Info("Host D3D12 Table de Pages GPU 2 niveaux initialisée (t0, space 2, pages 64 KiB)",
+		"ptMiB", pageTableBufBytes>>20,
+		"poolMiB", pagePoolBufBytes>>20,
+		"maxPages", PageTableMaxViews,
+		"firstSlot", PageTableFirstSRVSlot)
+}
+
+func (h *HostD3D12) mapSinglePageLocked(pageKey uint64, srvSlot uint32) {
+	if h.PageTablePtr == 0 {
+		return
+	}
+	ptU32 := unsafe.Slice((*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&h.PageTablePtr))), pageTableBufBytes/4)
+	l1 := (pageKey >> 12) & 0xFFF
+	l2 := pageKey & 0xFFF
+	blk := ptU32[l1]
+	if blk == 0 {
+		if h.PageNextBlk >= pageTableMaxBlks {
+			return
+		}
+		blk = h.PageNextBlk
+		h.PageNextBlk++
+		bOff := (pageTableL1Bytes + uint64(blk)*pageTableBlkBytes) / 4
+		for i := uint64(0); i < 4096; i++ {
+			ptU32[bOff+i*2] = DefaultNullSRVSlot
+			ptU32[bOff+i*2+1] = 0
+		}
+		ptU32[l1] = blk
+	}
+	eOff := (pageTableL1Bytes + uint64(blk)*pageTableBlkBytes)/4 + l2*2
+	ptU32[eOff] = srvSlot
+	ptU32[eOff+1] = uint32(pageKey << 16) // Toujours aligné 64 KiB -> vaLo - startLo == vaLo & 0xFFFF >= 0 !
+}
+
+func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
+	if h.PageTablePtr == 0 || h.PagePoolPtr == 0 || h.PageBufs == nil {
+		return
+	}
+	// 1. Draine les plages enregistrées et les découpe en pages alignées de 64 KiB (0 collision sous-page !)
+	ptRegMu.Lock()
+	pending := ptPendingReg
+	ptPendingReg = nil
+	ptRegMu.Unlock()
+
+	for _, r := range pending {
+		sz := r.size
+		if sz > (4 << 20) {
+			sz = 4 << 20 // Cap à 4 MiB (64 pages) par enregistrement
+		}
+		startPage := r.va >> 16
+		endPage := (r.va + sz - 1) >> 16
+		for p := startPage; p <= endPage; p++ {
+			if cur, ok := h.PageBufs[p]; ok {
+				if r.priority {
+					cur.priority = true
+				}
+				continue
+			}
+			// Réserve les 2 048 derniers slots exclusivement aux buffers prioritaires actifs de la scène 3D !
+			limit := int(PageTableMaxViews)
+			if !r.priority {
+				limit = int(PageTableMaxViews) - 2048
+			}
+			if len(h.PageBufs) >= limit {
+				break
+			}
+			h.PageBufs[p] = &pageBufEntry{
+				pageKey:  p,
+				guestVA:  p << 16,
+				priority: r.priority,
+			}
+		}
+	}
+
+	poolSlice := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.PagePoolPtr))), pagePoolBufBytes)
+	tStart := time.Now()
+	var copiedBytes uint64
+	var newMapped, refreshed uint32
+	const maxBytesPerFrame uint64 = 8 << 20
+
+	for _, e := range h.PageBufs {
+		if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 4*time.Millisecond {
+			break
+		}
+		if !e.mapped {
+			if h.PageNextView >= PageTableMaxViews {
+				continue
+			}
+			// Vérifie la lisibilité de la page 64 KiB (ou au moins les 4 KiB de tête si la fin n'est pas commit)
+			copyLen := pageTablePageSize
+			if !isReadable(uintptr(e.guestVA), pageTablePageSize) {
+				// Copie par tranches de 4 KiB pour les pages partiellement commitées
+				validLen := uint64(0)
+				for off := uint64(0); off < pageTablePageSize; off += 4096 {
+					if isReadable(uintptr(e.guestVA+off), 4096) {
+						validLen = off + 4096
+					} else if validLen > 0 {
+						break
+					}
+				}
+				if validLen == 0 {
+					continue
+				}
+				copyLen = validLen
+			}
+			off := uint64(h.PageNextView) * pageTablePageSize
+			dst := poolSlice[off : off+pageTablePageSize]
+			if copyLen < pageTablePageSize {
+				clear(dst[copyLen:])
+			}
+			src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&e.guestVA))), copyLen)
+			copy(dst[:copyLen], src)
+
+			e.poolOff = off
+			e.srvSlot = PageTableFirstSRVSlot + h.PageNextView
+			h.PageNextView++
+			h.PagePoolOff = uint64(h.PageNextView) * pageTablePageSize
+
+			srv := d3d12BufferSRVDesc{
+				Format:                  39,     // DXGI_FORMAT_R32_TYPELESS
+				ViewDimension:           1,      // BUFFER
+				Shader4ComponentMapping: 0x1688, // DEFAULT
+				FirstElement:            off / 4,
+				NumElements:             uint32(pageTablePageSize / 4),
+				Flags:                   1, // RAW
+			}
+			cpuH := h.SRVCPUStart + uintptr(e.srvSlot)*h.SRVStride
+			_ = comCall(h.Device, 18, h.PagePoolBuf, uintptr(unsafe.Pointer(&srv)), cpuH)
+			h.mapSinglePageLocked(e.pageKey, e.srvSlot)
+			e.mapped = true
+			e.lastHash = fastBufSampleHash(dst)
+			copiedBytes += copyLen
+			newMapped++
+		} else {
+			// Rafraîchit toute page 64 KiB modifiée par le CPU (constantes caméra, instances, CBV ring buffer)
+			if !isReadable(uintptr(e.guestVA), pageTablePageSize) {
+				continue
+			}
+			src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&e.guestVA))), pageTablePageSize)
+			hv := fastBufSampleHash(src)
+			if hv != e.lastHash {
+				copy(poolSlice[e.poolOff:e.poolOff+pageTablePageSize], src)
+				e.lastHash = hv
+				copiedBytes += pageTablePageSize
+				refreshed++
+			}
+		}
+	}
+
+	if (newMapped > 0 || refreshed > 0) && !h.pageTableLogged {
+		h.pageTableLogged = true
+		slog.Info("Host D3D12 Table de Pages GPU 2 niveaux active",
+			"mappedPages", h.PageNextView,
+			"l2Blocks", h.PageNextBlk-1,
+			"poolMiB", h.PagePoolOff>>20,
+			"newMapped", newMapped,
+			"refreshed", refreshed)
+	}
+}
+
+func fastBufSampleHash(b []byte) uint64 {
+	var h uint64 = 14695981039346656037
+	step := len(b) / 32
+	if step < 4 {
+		step = 4
+	}
+	for i := 0; i+4 <= len(b); i += step {
+		v := uint64(b[i]) | (uint64(b[i+1]) << 8) | (uint64(b[i+2]) << 16) | (uint64(b[i+3]) << 24)
+		h ^= v
+		h *= 1099511628211
+	}
+	return h
+}
