@@ -18,7 +18,7 @@ const (
 	DefaultNullSRVSlot uint32 = 960000
 	FirstCacheSRVSlot  uint32 = 960001
 
-	bindlessBufCap uint64 = 64 << 20 // 64 MiB ring buffer UPLOAD par trame pour CBV/Buffer SRV bindless
+	bindlessBufCap uint64 = 256 << 20 // 256 MiB ring buffer UPLOAD pour CBV/Buffer SRV bindless (meshlets/VB/IB/lights)
 )
 
 type bindlessTableReq struct {
@@ -179,8 +179,8 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		if byteLen < 16 {
 			byteLen = 16
 		}
-		if byteLen > 65536 {
-			byteLen = 65536
+		if byteLen > (4 << 20) {
+			byteLen = 4 << 20
 		}
 		byteLen = (byteLen + 15) &^ 15
 		off := (h.bindlessUploadOff + 15) &^ 15
@@ -341,8 +341,12 @@ type d3d12Tex2DUAVDesc struct {
 				}
 			}
 
-		case 0x55415631: // "UAV1" -> Texture2D UAV si RT offscreen connu, sinon RWByteAddressBuffer RAW UAV
+		case 0x55415631: // "UAV1" -> Texture2D UAV si RT offscreen connu (ou dim==3), sinon RWByteAddressBuffer RAW UAV
 			va := q[3]
+			dim := w[1]
+			if dim == 3 && va >= 0x10000 && h.RTCache[va] == nil && len(h.RTCache) < 200 {
+				_ = h.ensureHostRT(va)
+			}
 			if writeTex2DUAV(slot, va) {
 				h.BindlessHashes[slot] = hash
 				mirroredUAV++
@@ -372,8 +376,8 @@ type d3d12Tex2DUAVDesc struct {
 				if va >= 0x10000000 && va < 0x800000000000 && stride <= 4096 {
 					sz := w[2]
 					if stride > 0 {
-						if uint64(sz)*uint64(stride) > 65536 {
-							sz = 65536
+						if uint64(sz)*uint64(stride) > (4 << 20) {
+							sz = 4 << 20
 						} else {
 							sz *= stride
 						}
@@ -390,13 +394,30 @@ type d3d12Tex2DUAVDesc struct {
 		}
 	}
 
+	var tblLogCount int
 	for _, tr := range pendingTables {
 		if dirtyCount >= maxUpdatesPerFrame || time.Since(tStart) > 4*time.Millisecond {
 			break
 		}
 		for s := uint32(0); s < tr.count && dirtyCount < maxUpdatesPerFrame; s++ {
+			if len(pendingTables) >= 30 && !h.tableSampleLogged && tblLogCount < 8 {
+				p := tr.baseDesc + uintptr(s)*32
+				if checkReadableCached(uint64(p), 32) {
+					w := unsafe.Slice((*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), 8)
+					if (w[0] | w[1] | w[2] | w[3]) != 0 {
+						slog.Info("ASTRAL_BINDLESS_SAMPLE", "slot", tr.hostSlot+s, "s", s,
+							"w0_3", fmt.Sprintf("%08X %08X %08X %08X", w[0], w[1], w[2], w[3]),
+							"w4_7", fmt.Sprintf("%08X %08X %08X %08X", w[4], w[5], w[6], w[7]))
+						tblLogCount++
+					}
+				}
+			}
 			mirrorDescAt(tr.hostSlot+s, tr.baseDesc+uintptr(s)*32)
 		}
+	}
+	if tblLogCount > 0 {
+		h.tableSampleLogged = true
+		slog.Info("ASTRAL_BINDLESS_STATS", "pendingTables", len(pendingTables), "buf", mirroredBuf, "tex", mirroredTex, "uav", mirroredUAV, "uploadMiB", h.bindlessUploadOff>>20)
 	}
 
 	// 2. Balayage rapide des 4 096 premiers slots du heap principal

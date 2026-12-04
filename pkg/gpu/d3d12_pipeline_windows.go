@@ -69,6 +69,7 @@ type HostDrawPass struct {
 	HostPSO          uintptr
 	IsDXIL           bool // true si HostPSO est un shader 3D DXIL SM 6.6 compilé (ne pas contourner par CopyResource)
 	IsMesh           bool // true pour un appel DispatchMesh (ID3D12GraphicsCommandList6::DispatchMesh slot 79)
+	IsCompute        bool // true pour un appel Dispatch Compute entrelacé dans l'ordre exact d'enregistrement GPU
 	IsDepthOnly      bool // true pour un PSO sans Pixel Shader (0 RTV + DSV D32_FLOAT)
 	MeshX            uint32
 	MeshY            uint32
@@ -999,7 +1000,7 @@ float4 PSMain(VSOut i) : SV_Target {
 	// Buffers dynamiques persistants UPLOAD pour VB (32 MiB), IB (16 MiB), CB (16 MiB = 1024x16 KiB) et Staging Texture (32 MiB)
 	h.UploadVB, h.UploadVBPtr, h.UploadVBGPU = h.createUploadBuffer(32 << 20)
 	h.UploadIB, h.UploadIBPtr, h.UploadIBGPU = h.createUploadBuffer(16 << 20)
-	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(16 << 20)
+	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(64 << 20)
 	h.UploadTex, h.UploadTexPtr, _ = h.createUploadBuffer(32 << 20)
 	h.initComputePipeline()
 	slog.Info("Host D3D12 Replay PSO matériel compilé (VS+PS+CS DXBC, RootCBV b0 + SRV t0x64 + UAV u0 + VB/IB)",

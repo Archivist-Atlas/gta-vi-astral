@@ -135,10 +135,10 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			sh.Threads = [3]uint32{64, 1, 1}
 		}
 	} else if stg == dxil.StageMS {
-		sh.Threads = [3]uint32{64, 1, 1}
+		sh.Threads = [3]uint32{128, 1, 1}
 		sh.Mesh = &dxil.MeshInfo{
-			MaxVertices:   64,
-			MaxPrimitives: 64,
+			MaxVertices:   128,
+			MaxPrimitives: 128,
 			Topology:      2, // triangle
 		}
 		if len(outSig) > 0 {
@@ -355,13 +355,30 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		}
 	}
 
-	// Entrées selon l'étage + UserData SGPRs live-in (chargés depuis les 64 octets hauts du Root CBV à 16128..16191).
+	// Entrées selon l'étage + UserData SGPRs mappés exactement depuis prog.Layout (FSSM : RootSlot -> FirstUserDword -> SGPR).
+	// Chaque RootSlot (0..7) occupe 2 dwords fixes dans UserData[slot*2 .. slot*2+1] (offset CBV 16128..16191).
 	const userDataCBOffset uint32 = 16128 // cbuffer reg 1008..1011
+	loadLayoutUserData := func() bool {
+		loadedAny := false
+		for _, rp := range prog.Layout {
+			if rp.UserSGPRs == 0 || rp.RootSlot >= 8 {
+				continue
+			}
+			dstSGPR := uint32(prog.Stage.UserSGPR(rp.FirstUserDword))
+			for d := uint32(0); d < rp.UserSGPRs && d < 2 && dstSGPR+d < 106; d++ {
+				sReg[dstSGPR+d] = readCB(userDataCBOffset + (uint32(rp.RootSlot)*2+d)*4)
+				loadedAny = true
+			}
+		}
+		return loadedAny
+	}
 	var meshTid dxil.V
 	if stg == dxil.StageVS {
-		for i := 0; i < 16; i++ {
-			if userDataLiveIn[i] {
-				sReg[i] = readCB(userDataCBOffset + uint32(i)*4)
+		if !loadLayoutUserData() {
+			for i := 0; i < 16; i++ {
+				if userDataLiveIn[i] {
+					sReg[i] = readCB(userDataCBOffset + uint32(i)*4)
+				}
 			}
 		}
 		vIdx := 0
@@ -376,18 +393,23 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			}
 		}
 	} else if stg == dxil.StagePS {
-		for i := 0; i < 16; i++ {
-			if userDataLiveIn[i] {
-				sReg[i] = readCB(userDataCBOffset + uint32(i)*4)
+		if !loadLayoutUserData() {
+			for i := 0; i < 16; i++ {
+				if userDataLiveIn[i] {
+					sReg[i] = readCB(userDataCBOffset + uint32(i)*4)
+				}
 			}
 		}
 	} else if stg == dxil.StageCS {
-		// ABI matériel RDNA2 Compute : UserData en s0..s[userSGPRs-1], puis GroupID.x/y/z juste après selon COMPUTE_PGM_RSRC2.
+		// ABI matériel RDNA2 Compute : UserData mappé via prog.Layout (ex. slot=0 -> firstUD=4 -> s4),
+		// puis GroupID.x/y/z placés juste après userSGPRs selon COMPUTE_PGM_RSRC2.
 		userSGPRs := uint32((prog.ComputeRsrc2 >> 1) & 0x1F)
 		if prog.ComputeRsrc2 != 0 {
-			for i := uint32(0); i < 16 && i < userSGPRs; i++ {
-				if userDataLiveIn[i] {
-					sReg[i] = readCB(userDataCBOffset + i*4)
+			if !loadLayoutUserData() {
+				for i := uint32(0); i < 16 && i < userSGPRs; i++ {
+					if userDataLiveIn[i] {
+						sReg[i] = readCB(userDataCBOffset + i*4)
+					}
 				}
 			}
 			nextS := userSGPRs
@@ -414,19 +436,21 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	} else if stg == dxil.StageMS {
 		// ABI matériel RDNA2 Mesh/NGG fusionné :
 		// - s0..s7 = SGPRs système (s3 bits 24..27 = wave index dans le groupe)
-		// - s8..s23 = UserData[0..15] (pointeurs CBV/SRV/tables bindless !)
+		// - prog.Layout mappe chaque RootSlot (0..7) exactement dans s[8 + FirstUserDword] (ex. s16..s22 !)
 		// - v0..v2 = ThreadIDInGroup, v5 = GroupID.x * 64 (MeshGroup lu via v_readfirstlane)
 		vReg[0] = sh.ThreadIDInGroup(b, 0)
 		vReg[1] = sh.ThreadIDInGroup(b, 1)
 		vReg[2] = sh.ThreadIDInGroup(b, 2)
-		vReg[5] = m.Bin(b, dxil.BinMul, sh.GroupID(b, 0), m.I32(64))
+		vReg[5] = m.Bin(b, dxil.BinMul, sh.GroupID(b, 0), m.I32(128))
 		sReg[3] = m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinLShr, vReg[0], m.I32(5)), m.I32(24))
-		for i := uint32(0); i < 16; i++ {
-			if userDataLiveIn[i] && userBase+i < 106 {
-				sReg[userBase+i] = readCB(userDataCBOffset + i*4)
+		if !loadLayoutUserData() {
+			for i := uint32(0); i < 16; i++ {
+				if userDataLiveIn[i] && userBase+i < 106 {
+					sReg[userBase+i] = readCB(userDataCBOffset + i*4)
+				}
 			}
 		}
-		meshTid = m.Bin(b, dxil.BinAnd, vReg[0], m.I32(63))
+		meshTid = m.Bin(b, dxil.BinAnd, vReg[0], m.I32(127))
 		hasPrimExport := false
 		for _, ins := range insts {
 			if ins.Encoding == EncEXP && ((ins.Word0>>4)&0x3F) == 20 {
@@ -436,9 +460,9 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		}
 		primCnt := zeroI32
 		if hasPrimExport {
-			primCnt = m.I32(64)
+			primCnt = m.I32(128)
 		}
-		sh.SetMeshOutputCounts(b, m.I32(64), primCnt)
+		sh.SetMeshOutputCounts(b, m.I32(128), primCnt)
 		if hasPrimExport {
 			// Pré-cull toutes les primitives à (0,0,0) dans le bloc d'entrée (comme VIctory mesh_prologue) :
 			// évite les triangles parasites sur les lanes inactives.
@@ -977,6 +1001,13 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				res, ok = m.Bin(b, dxil.BinLShr, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), true
 			case 0x20, 0x21: // s_ashr_i32 / i64
 				res, ok = m.Bin(b, dxil.BinAShr, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), true
+			case 0x27, 0x28: // s_bfe_u32 / s_bfe_i32 (extrait width bits à offset : indispensable pour waveIdx & numPrims Mesh !)
+				offBits := m.Bin(b, dxil.BinAnd, bI, m.I32(31))
+				wBits := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, bI, m.I32(16)), m.I32(0x7F))
+				wClamped := m.Select(b, m.Cmp(b, dxil.PredULTI, wBits, m.I32(32)), wBits, m.I32(31))
+				mask := m.Select(b, m.Cmp(b, dxil.PredUGEI, wBits, m.I32(32)), allOnes,
+					m.Bin(b, dxil.BinSub, m.Bin(b, dxil.BinShl, oneI32, wClamped), oneI32))
+				res, ok = m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, aI, offBits), mask), true
 			case 0x2C: // s_mul_i32
 				res, ok = m.Bin(b, dxil.BinMul, aI, bI), true
 			case 0x2E, 0x2F, 0x30, 0x31: // s_lshl1..4_add_u32
@@ -997,7 +1028,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					scc = m.Cmp(b, dxil.PredULTI, res, aI)
 				case 0x01: // s_sub_u32 : SCC = borrow (bI > aI)
 					scc = m.Cmp(b, dxil.PredUGTI, bI, aI)
-				case 0x02, 0x03, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21:
+				case 0x02, 0x03, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x1C, 0x1D, 0x1E, 0x1F, 0x20, 0x21, 0x27, 0x28:
 					scc = m.Cmp(b, dxil.PredNE, res, zeroI32)
 				case 0x06, 0x07: // s_min_i32 / u32
 					scc = m.Cmp(b, dxil.PredEQ, res, aI)
@@ -1132,16 +1163,8 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				hi := m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAnd, bI, m.I32(0xFFFF)), m.I32(16))
 				writeV(vdst, m.Bin(b, dxil.BinOr, lo, hi))
 				ok = true
-			case op == 0x366: // v_dot2_f32_f16 (f16x2 dot product + cF)
-				a0 := f16ToF32(m.Bin(b, dxil.BinAnd, aI, m.I32(0xFFFF)))
-				a1 := f16ToF32(m.Bin(b, dxil.BinLShr, aI, m.I32(16)))
-				b0 := f16ToF32(m.Bin(b, dxil.BinAnd, bI, m.I32(0xFFFF)))
-				b1 := f16ToF32(m.Bin(b, dxil.BinLShr, bI, m.I32(16)))
-				dot := sh.FMA(b, a1, b1, sh.FMA(b, a0, b0, cF))
-				if clamp {
-					dot = sh.UnaryF32(b, 7, dot)
-				}
-				writeV(vdst, asI32(dot))
+			case op == 0x346: // v_lshl_add_u32 : (src0 << (src1 & 31)) + src2 (calcul pixelX/Y en CS et threadID en MS !)
+				writeV(vdst, m.Bin(b, dxil.BinAdd, m.Bin(b, dxil.BinShl, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), cI))
 				ok = true
 			case op == 0x148 || op == 0x149: // v_bfe_u32 / v_bfe_i32
 				shAmt := m.Bin(b, dxil.BinAnd, bI, m.I32(31))
@@ -1178,7 +1201,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				vcc = m.Cmp(b, dxil.PredULTI, sum, aI)
 				writeV(vdst, sum)
 				ok = true
-			case op == 0x311 || op == 0x389: // v_mbcnt_lo_u32_b32 (calcul d'index de lane dans la wave pour Mesh/CS)
+			case op == 0x311 || op == 0x365 || op == 0x389: // v_mbcnt_lo_u32_b32 (GFX10 = 0x365, calcul d'index de lane dans la wave)
 				lane := zeroI32
 				if stg == dxil.StageCS || stg == dxil.StageMS {
 					lane = m.Bin(b, dxil.BinAnd, sh.ThreadIDInGroup(b, 0), m.I32(63))
@@ -1186,7 +1209,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				loCnt := m.Select(b, m.Cmp(b, dxil.PredULTI, lane, m.I32(32)), lane, m.I32(32))
 				writeV(vdst, m.Bin(b, dxil.BinAdd, loCnt, bI))
 				ok = true
-			case op == 0x312 || op == 0x38A: // v_mbcnt_hi_u32_b32
+			case op == 0x312 || op == 0x366 || op == 0x38A: // v_mbcnt_hi_u32_b32 (GFX10 = 0x366)
 				lane := zeroI32
 				if stg == dxil.StageCS || stg == dxil.StageMS {
 					lane = m.Bin(b, dxil.BinAnd, sh.ThreadIDInGroup(b, 0), m.I32(63))
@@ -1310,16 +1333,21 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					foundCBSlot = true
 				}
 				// Charge les valeurs depuis la Table de Pages GPU 2 niveaux (t0, space 2) si s[sbase:sbase+1]
-				// contient une adresse virtuelle 64-bit invitée (vaHi != 0), sinon repli transparent sur le Root CBV b0/b1.
+				// contient une adresse virtuelle 64-bit invitée (y compris V# construit en place pour s_buffer_load_dword* :
+				// s[sbase]=vaLo, s[sbase+1]&0xFFFF=vaHi !), sinon repli transparent sur le Root CBV b0/b1.
 				var ptVals []dxil.V
 				var hasPtr dxil.V
-				usePT := !isBufferLoad && sbase+1 < 106
+				usePT := sbase+1 < 106
 				if usePT {
-					vaLo, vaHi := addVA(sReg[sbase], sReg[sbase+1], m.I32(off))
+					hiRaw := sReg[sbase+1]
+					if isBufferLoad {
+						hiRaw = m.Bin(b, dxil.BinAnd, hiRaw, m.I32(0xFFFF))
+					}
+					vaLo, vaHi := addVA(sReg[sbase], hiRaw, m.I32(off))
 					if soff < 106 {
 						vaLo, vaHi = addVA(vaLo, vaHi, sReg[soff])
 					}
-					hasPtr = m.Cmp(b, dxil.PredNE, vaHi, zeroI32)
+					hasPtr = m.Bin(b, dxil.BinAnd, m.Cmp(b, dxil.PredNE, vaHi, zeroI32), m.Cmp(b, dxil.PredULTI, vaHi, m.I32(0x100)))
 					ptVals = loadFromGuestVA(vaLo, vaHi, count)
 				}
 				if soff < 106 {
@@ -1409,8 +1437,19 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				}
 				h := sh.CreateHandleFromHeap(b, heapIdx, false, nonUni, 11, 0)
 				loaded := sh.RawBufferLoadI32(b, h, offVal, uint8((1<<n)-1))
-				for k := uint32(0); k < n; k++ {
-					writeV((vdata+k)&0xFF, loaded[k])
+				if baseS := srsrc * 4; baseS+1 < 106 && !sDescValid[baseS] {
+					// V# construit en place dans s[baseS:baseS+3] (Root SRV/CBV 64-bit : vaLo=s[baseS], vaHi=s[baseS+1]&0xFFFF)
+					hiRaw := m.Bin(b, dxil.BinAnd, sReg[baseS+1], m.I32(0xFFFF))
+					vaLo, vaHi := addVA(sReg[baseS], hiRaw, offVal)
+					hasPtr := m.Bin(b, dxil.BinAnd, m.Cmp(b, dxil.PredNE, vaHi, zeroI32), m.Cmp(b, dxil.PredULTI, vaHi, m.I32(0x100)))
+					ptVals := loadFromGuestVA(vaLo, vaHi, n)
+					for k := uint32(0); k < n; k++ {
+						writeV((vdata+k)&0xFF, m.Select(b, hasPtr, ptVals[k], loaded[k]))
+					}
+				} else {
+					for k := uint32(0); k < n; k++ {
+						writeV((vdata+k)&0xFF, loaded[k])
+					}
 				}
 				ok = true
 			}
@@ -1584,7 +1623,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				} else {
 					vaLo, vaHi = addVA(vReg[vaddr], vReg[(vaddr+1)&0xFF], m.I32(immOff))
 				}
-				hasPtr := m.Cmp(b, dxil.PredNE, vaHi, zeroI32)
+				hasPtr := m.Bin(b, dxil.BinAnd, m.Cmp(b, dxil.PredNE, vaHi, zeroI32), m.Cmp(b, dxil.PredULTI, vaHi, m.I32(0x100)))
 				ptVals := loadFromGuestVA(vaLo, vaHi, n)
 				for k := uint32(0); k < n; k++ {
 					cbVal := readCBDynamic(m.Bin(b, dxil.BinAdd, offVal, m.I32(k*4)))
@@ -1621,9 +1660,9 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			case target == 20 && stg == dxil.StageMS: // exp prim (NGG/Mesh : 3 indices 9-bit dans vsrc[0], bit 31 = cull)
 				packed := vReg[vsrc[0]]
 				culled := m.Cmp(b, dxil.PredSLT, packed, zeroI32)
-				i0 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, packed, m.I32(63)))
-				i1 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(10)), m.I32(63)))
-				i2 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(20)), m.I32(63)))
+				i0 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, packed, m.I32(127)))
+				i1 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(10)), m.I32(127)))
+				i2 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(20)), m.I32(127)))
 				sh.EmitIndices(b, meshTid, i0, i1, i2)
 			case target < 4: // mrt0..3
 				for c := 0; c < 4; c++ {

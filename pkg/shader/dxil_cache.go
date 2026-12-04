@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 )
 
-const dxilCacheVersion = "dxil-v9"
+const dxilCacheVersion = "dxil-v13"
 
 var (
 	dxilCacheDirOnce sync.Once
@@ -24,7 +24,7 @@ func dxilCacheDir() string {
 		if err != nil || base == "" {
 			base = os.TempDir()
 		}
-		dir := filepath.Join(base, "gta-vi-astral", "dxil-cache-v9")
+		dir := filepath.Join(base, "gta-vi-astral", "dxil-cache-v13")
 		if err := os.MkdirAll(dir, 0o755); err == nil {
 			dxilCacheDirPath = dir
 		}

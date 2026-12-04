@@ -155,6 +155,7 @@ type HostD3D12 struct {
 	bindlessValidBytes uint64
 	BindlessHashes     []uint64
 	bindlessLogged     bool
+	tableSampleLogged  bool
 	PageTableBuf       uintptr
 	PageTablePtr       uintptr
 	PageTableGPU       uint64
@@ -850,7 +851,76 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				ibOff := uint64(0)
 				bbDrawnThisFrame := false
 				rtHasDraws := make(map[uint64]bool, 32)
+				csRootBound := false
+				csDispatchCount := 0
 				for idxPass, d := range draws {
+					if d.IsCompute {
+						if d.HostPSO != 0 && h.ComputeRootSig != 0 && d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
+							if !csRootBound {
+								_ = comCall(h.CmdList, 29, h.ComputeRootSig) // SetComputeRootSignature
+								_ = comCall(h.CmdList, 41, 1, uintptr(h.ComputeUAVGPU))
+								if h.PageTableGPU != 0 {
+									_ = comCall(h.CmdList, 39, 6, uintptr(h.PageTableGPU))
+								}
+								if h.NullSRVGPU != 0 {
+									_ = comCall(h.CmdList, 31, 2, h.NullSRVGPU)
+									_ = comCall(h.CmdList, 31, 3, h.NullSRVGPU)
+									_ = comCall(h.CmdList, 31, 4, h.NullSRVGPU)
+									_ = comCall(h.CmdList, 31, 5, h.NullSRVGPU)
+								}
+								for _, rt := range h.RTCache {
+									if rt != nil && rt.res != 0 && rt.state != 0x8 {
+										br := d3d12ResourceBarrier{Resource: rt.res, Subresource: 0xFFFFFFFF, StateBefore: rt.state, StateAfter: 0x8 /* UNORDERED_ACCESS */}
+										_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br)))
+										rt.state = 0x8
+									}
+								}
+								csRootBound = true
+							}
+							if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
+								cbSlot := uint64(3584+(csDispatchCount%512)) * 16384
+								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 64<<20)[cbSlot : cbSlot+16384]
+								clear(dstCB)
+								if len(d.CBData) > 0 {
+									cpN := len(d.CBData)
+									if cpN > 16128 {
+										cpN = 16128
+									}
+									copy(dstCB[:cpN], d.CBData[:cpN])
+								}
+								ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 16)
+								copy(ud, d.UserData[:])
+								_ = comCall(h.CmdList, 37, 0, uintptr(h.UploadCBGPU+cbSlot))
+							}
+							_ = comCall(h.CmdList, 25, d.HostPSO)
+							gx, gy, gz := d.MeshX, d.MeshY, d.MeshZ
+							if gx > 1024 {
+								gx = 1024
+							}
+							if gy > 1024 {
+								gy = 1024
+							}
+							if gz > 64 {
+								gz = 64
+							}
+							_ = comCall(h.CmdList, 14, uintptr(gx), uintptr(gy), uintptr(gz))
+							csDispatchCount++
+						}
+						continue
+					}
+					if csRootBound {
+						_ = comCall(h.CmdList, 30, h.ReplayRootSig)
+						if h.PageTableGPU != 0 {
+							_ = comCall(h.CmdList, 40, 6, uintptr(h.PageTableGPU))
+						}
+						if h.NullSRVGPU != 0 {
+							_ = comCall(h.CmdList, 32, 1, h.NullSRVGPU)
+							_ = comCall(h.CmdList, 32, 3, h.NullSRVGPU)
+							_ = comCall(h.CmdList, 32, 4, h.NullSRVGPU)
+							_ = comCall(h.CmdList, 32, 5, h.NullSRVGPU)
+						}
+						csRootBound = false
+					}
 					if d.IsDepthClear {
 						continue
 					}
@@ -1347,7 +1417,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				h.scene3DCount++
 				if !yuvRenderedThisFrame {
 					h.live3DCount++
-					if len(draws) >= 200 {
+					if len(draws) >= 400 {
 						h.world3DCount++
 						if h.world3DCount == 5 || h.world3DCount == 25 {
 							h.pending3DSnap = true
@@ -1438,6 +1508,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				var firstMeshTgt uint64
 				var firstMeshUD [8]uint32
 				for _, d := range draws {
+					if d.IsCompute && d.HostPSO != 0 {
+						activeCS++
+					}
 					if d.IsMesh && d.HostPSO != 0 {
 						if meshDraws == 0 {
 							firstMeshTgt = d.TargetVA
