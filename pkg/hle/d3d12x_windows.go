@@ -310,6 +310,9 @@ type d3d12xState struct {
 	gfxPSOCache     map[gfxPSOKey]compiledGfxEntry
 	csPSOCache      map[[16]byte]uintptr
 	meshPSOCache    map[[32]byte]compiledGfxEntry
+	gfxInFlight     map[gfxPSOKey]struct{}
+	csInFlight      map[[16]byte]struct{}
+	meshInFlight    map[[32]byte]struct{}
 	uniqueVS        map[[16]byte]struct{}
 	uniquePS        map[[16]byte]struct{}
 	uniqueMS        map[[16]byte]struct{}
@@ -368,6 +371,9 @@ func newD3D12XDevice() uintptr {
 		gfxPSOCache:    make(map[gfxPSOKey]compiledGfxEntry),
 		csPSOCache:     make(map[[16]byte]uintptr),
 		meshPSOCache:   make(map[[32]byte]compiledGfxEntry),
+		gfxInFlight:    make(map[gfxPSOKey]struct{}),
+		csInFlight:     make(map[[16]byte]struct{}),
+		meshInFlight:   make(map[[32]byte]struct{}),
 		uniqueVS:       make(map[[16]byte]struct{}),
 		uniquePS:       make(map[[16]byte]struct{}),
 		uniqueMS:       make(map[[16]byte]struct{}),
@@ -1120,14 +1126,26 @@ func newD3D12XDevice() uintptr {
 	recordDrawPass := func(cmdList uintptr, indexed bool, count, instCount, startLoc uint32, baseVtx int32, startInst uint32) {
 		st.mu.Lock()
 		ls := st.getListStateLocked(cmdList)
-		if ls.hostPSO == 0 && ls.guestPSO != nil && ls.guestPSO.hostPSO != 0 {
+		if ls.hostPSO == 0 && ls.guestPSO != nil {
 			gp := ls.guestPSO
-			ls.hostPSO = gp.hostPSO
-			ls.isDXIL = gp.isDXIL
-			ls.cbSlot = gp.vsCBSlot
-			ls.psCBSlot = gp.psCBSlot
-			ls.psSRVSlots = gp.psSRVSlots
-			ls.psSRVCount = gp.psSRVCount
+			if gp.hostPSO == 0 && gp.hasVS {
+				if cached, ok := st.gfxPSOCache[makeGfxPSOKey(gp)]; ok && cached.hostPSO != 0 {
+					gp.hostPSO = cached.hostPSO
+					gp.isDXIL = cached.isDXIL
+					gp.vsCBSlot = cached.vsCBSlot
+					gp.psCBSlot = cached.psCBSlot
+					gp.psSRVSlots = cached.psSRVSlots
+					gp.psSRVCount = cached.psSRVCount
+				}
+			}
+			if gp.hostPSO != 0 {
+				ls.hostPSO = gp.hostPSO
+				ls.isDXIL = gp.isDXIL
+				ls.cbSlot = gp.vsCBSlot
+				ls.psCBSlot = gp.psCBSlot
+				ls.psSRVSlots = gp.psSRVSlots
+				ls.psSRVCount = gp.psSRVCount
+			}
 		}
 		if len(st.listDraws[cmdList]) < 512 {
 			pass := gpu.HostDrawPass{
@@ -1491,20 +1509,36 @@ func newD3D12XDevice() uintptr {
 				st.csCacheHits.Add(1)
 				return
 			}
-			csData := st.dxbcBlobs[gp.csHash]
-			st.mu.Unlock()
-			if len(csData) < 32 {
-				return
-			}
-			// Évite d'engorger le compilateur D3D12 avec des méga-compute shaders > 200 Ko
-			// pendant l'entrée dans la scène 3D (les PSO Graphics passent d'abord).
-			if len(csData) > 200*1024 && scene3DFrames.Load() < 30 {
+			if _, busy := st.csInFlight[gp.csHash]; busy {
+				st.mu.Unlock()
 				gp.compiled.Store(false)
 				return
 			}
+			csData := st.dxbcBlobs[gp.csHash]
+			if len(csData) < 32 {
+				st.mu.Unlock()
+				return
+			}
+			// Évite d'engorger le compilateur D3D12 avec des méga-compute shaders > 200 Ko
+			// pendant l'entrée dans la scène 3D (les PSO Graphics/Mesh passent d'abord).
+			if len(csData) > 200*1024 && scene3DFrames.Load() < 30 {
+				st.mu.Unlock()
+				gp.compiled.Store(false)
+				return
+			}
+			st.csInFlight[gp.csHash] = struct{}{}
+			st.mu.Unlock()
 			go func() {
+				defer func() {
+					st.mu.Lock()
+					delete(st.csInFlight, gp.csHash)
+					st.mu.Unlock()
+				}()
 				csCompileSem <- struct{}{}
-				defer func() { <-csCompileSem }()
+				defer func() {
+					time.Sleep(4 * time.Millisecond) // laisse respirer le thread audio Opus & le rendu
+					<-csCompileSem
+				}()
 				for pendingGfx.Load() > 0 {
 					time.Sleep(2 * time.Millisecond)
 				}
@@ -1569,20 +1603,35 @@ func newD3D12XDevice() uintptr {
 				st.meshCacheHits.Add(1)
 				return
 			}
+			if _, busy := st.meshInFlight[meshKey]; busy {
+				st.mu.Unlock()
+				gp.compiled.Store(false)
+				return
+			}
 			msData := st.dxbcBlobs[gp.msHash]
 			var psData []byte
 			if gp.hasPS {
 				psData = st.dxbcBlobs[gp.psHash]
 			}
-			st.mu.Unlock()
 			if len(msData) < 32 {
+				st.mu.Unlock()
 				return
 			}
+			st.meshInFlight[meshKey] = struct{}{}
+			st.mu.Unlock()
 			pendingGfx.Add(1)
 			go func() {
 				defer pendingGfx.Add(-1)
+				defer func() {
+					st.mu.Lock()
+					delete(st.meshInFlight, meshKey)
+					st.mu.Unlock()
+				}()
 				gfxCompileSem <- struct{}{}
-				defer func() { <-gfxCompileSem }()
+				defer func() {
+					time.Sleep(2 * time.Millisecond)
+					<-gfxCompileSem
+				}()
 				st.mu.Lock()
 				if cachedM, ok := st.meshPSOCache[meshKey]; ok && cachedM.hostPSO != 0 {
 					gp.hostPSO = cachedM.hostPSO
@@ -1687,14 +1736,26 @@ func newD3D12XDevice() uintptr {
 			st.gfxCacheHits.Add(1)
 			return
 		}
+		if _, busy := st.gfxInFlight[psoKey]; busy {
+			st.mu.Unlock()
+			gp.compiled.Store(false)
+			return
+		}
 		vsData := st.dxbcBlobs[gp.vsHash]
 		var psData []byte
 		if gp.hasPS {
 			psData = st.dxbcBlobs[gp.psHash]
 		}
-		st.mu.Unlock()
 		if len(vsData) < 32 || (gp.hasPS && len(psData) < 32) {
+			st.mu.Unlock()
 			return
+		}
+		st.gfxInFlight[psoKey] = struct{}{}
+		st.mu.Unlock()
+		releaseGfxInFlight := func() {
+			st.mu.Lock()
+			delete(st.gfxInFlight, psoKey)
+			st.mu.Unlock()
 		}
 		runGraphicsCompile := func(is3DPhase bool, asyncLarge bool) {
 			// Revérifie le cache mémoire après attente dans le sémaphore (plusieurs variantes PSO peuvent partager la même clé).
@@ -1955,11 +2016,16 @@ func newD3D12XDevice() uintptr {
 			pendingGfx.Add(1)
 			go func() {
 				defer pendingGfx.Add(-1)
+				defer releaseGfxInFlight()
 				gfxCompileSem <- struct{}{}
-				defer func() { <-gfxCompileSem }()
+				defer func() {
+					time.Sleep(2 * time.Millisecond)
+					<-gfxCompileSem
+				}()
 				runGraphicsCompile(true, false)
 			}()
 		} else {
+			defer releaseGfxInFlight()
 			runGraphicsCompile(false, true)
 		}
 	}
@@ -2542,8 +2608,22 @@ func newD3D12XDevice() uintptr {
 		if gx > 0 && gy > 0 && gz > 0 {
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
-			if ls.hostMeshPSO == 0 && ls.guestPSO != nil && ls.guestPSO.hasMS && ls.guestPSO.hostPSO != 0 {
-				ls.hostMeshPSO = ls.guestPSO.hostPSO
+			if ls.hostMeshPSO == 0 && ls.guestPSO != nil && ls.guestPSO.hasMS {
+				gp := ls.guestPSO
+				if gp.hostPSO == 0 {
+					var mk [32]byte
+					copy(mk[0:16], gp.msHash[:])
+					if gp.hasPS {
+						copy(mk[16:32], gp.psHash[:])
+					}
+					if cm, ok := st.meshPSOCache[mk]; ok && cm.hostPSO != 0 {
+						gp.hostPSO = cm.hostPSO
+						gp.isDXIL = true
+					}
+				}
+				if gp.hostPSO != 0 {
+					ls.hostMeshPSO = gp.hostPSO
+				}
 			}
 			if ls.hostMeshPSO != 0 && len(st.listDraws[this]) < 512 {
 				pass := gpu.HostDrawPass{

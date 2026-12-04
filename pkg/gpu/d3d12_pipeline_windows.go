@@ -677,12 +677,10 @@ func CreateHostMeshPSOFromDXIL(msBC, psBC []byte, blend *HostBlendState) (uintpt
 	type subRast struct {
 		Typ  uint32
 		Rast d3d12RasterizerDesc
-		Pad  uint32
 	}
 	type subDS struct {
 		Typ uint32
 		DS  d3d12DepthStencilDesc
-		Pad uint32
 	}
 	type subRTVs struct {
 		Typ     uint32

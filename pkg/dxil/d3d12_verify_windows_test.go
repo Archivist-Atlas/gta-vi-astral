@@ -307,10 +307,27 @@ func TestDXILHardwareCreatePSOOnWindowsD3D12(t *testing.T) {
 			Pad uint32
 			BC  bytecode
 		}
+		type subBlend struct {
+			Typ   uint32
+			Blend blendDesc
+			Pad   uint32
+		}
+		type subRast struct {
+			Typ  uint32
+			Rast rastDesc
+		}
+		type subDS struct {
+			Typ uint32
+			DS  dsDesc
+		}
 		type subRTVs struct {
 			Typ     uint32
 			Formats [8]uint32
 			Num     uint32
+		}
+		type subDSVFmt struct {
+			Typ uint32
+			Fmt uint32
 		}
 		type subSample struct {
 			Typ     uint32
@@ -319,18 +336,32 @@ func TestDXILHardwareCreatePSOOnWindowsD3D12(t *testing.T) {
 			Pad     uint32
 		}
 		type meshStream struct {
-			RS  subRS
-			MS  subBC
-			PS  subBC
-			RTV subRTVs
-			Smp subSample
+			RS   subRS
+			MS   subBC
+			PS   subBC
+			Bld  subBlend
+			Rast subRast
+			DS   subDS
+			RTV  subRTVs
+			DSV  subDSVFmt
+			Smp  subSample
+		}
+		var bDesc blendDesc
+		bDesc.RenderTarget[0] = rtBlend{
+			SrcBlend: 2, DestBlend: 1, BlendOp: 1,
+			SrcBlendAlpha: 2, DestBlendAlpha: 1, BlendOpAlpha: 1,
+			RenderTargetWriteMask: 0x0F,
 		}
 		stream := meshStream{
-			RS:  subRS{Typ: 0, RS: rootSig},
-			MS:  subBC{Typ: 25, BC: bytecode{Ptr: uintptr(unsafe.Pointer(&msBC[0])), Len: uintptr(len(msBC))}},
-			PS:  subBC{Typ: 2, BC: bytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}},
-			RTV: subRTVs{Typ: 15, Formats: [8]uint32{28}, Num: 1},
-			Smp: subSample{Typ: 17, Count: 1},
+			RS:   subRS{Typ: 0, RS: rootSig},
+			MS:   subBC{Typ: 25, BC: bytecode{Ptr: uintptr(unsafe.Pointer(&msBC[0])), Len: uintptr(len(msBC))}},
+			PS:   subBC{Typ: 2, BC: bytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}},
+			Bld:  subBlend{Typ: 8, Blend: bDesc},
+			Rast: subRast{Typ: 10, Rast: rastDesc{FillMode: 3, CullMode: 1, DepthClipEnable: 1}},
+			DS:   subDS{Typ: 11, DS: dsDesc{DepthFunc: 8}},
+			RTV:  subRTVs{Typ: 15, Formats: [8]uint32{28}, Num: 1},
+			DSV:  subDSVFmt{Typ: 16, Fmt: 0},
+			Smp:  subSample{Typ: 17, Count: 1},
 		}
 		type streamDesc struct {
 			Size uintptr
@@ -345,5 +376,20 @@ func TestDXILHardwareCreatePSOOnWindowsD3D12(t *testing.T) {
 		}
 		defer comCallTest(meshPSO, 2)
 		t.Logf("SUCCÈS MATÉRIEL D3D12 : Mesh PSO DXIL SM 6.6 MS+PS accepté (ms=%d, ps=%d, pso=0x%X)", len(msBC), len(psBC), meshPSO)
+
+		// 4b. Test Mesh Shader depth-only (MS seul sans PS, DSV=D32_FLOAT) !
+		streamDepth := stream
+		streamDepth.PS = subBC{Typ: 2}
+		streamDepth.RTV = subRTVs{Typ: 15, Num: 0}
+		streamDepth.DSV = subDSVFmt{Typ: 16, Fmt: 40}
+		streamDepth.DS = subDS{Typ: 11, DS: dsDesc{DepthEnable: 1, DepthWriteMask: 1, DepthFunc: 8}}
+		sdDepth := streamDesc{Size: unsafe.Sizeof(streamDepth), Ptr: uintptr(unsafe.Pointer(&streamDepth))}
+		var meshDepthPSO uintptr
+		hr = comCallTest(dev2, 47, uintptr(unsafe.Pointer(&sdDepth)), uintptr(unsafe.Pointer(&iidPSO[0])), uintptr(unsafe.Pointer(&meshDepthPSO)))
+		if int32(hr) < 0 || meshDepthPSO == 0 {
+			t.Fatalf("CreatePipelineState(DXIL SM 6.6 MS depth-only) rejeté par le pilote D3D12 (hr=0x%08X, ms=%d)", uint32(hr), len(msBC))
+		}
+		defer comCallTest(meshDepthPSO, 2)
+		t.Logf("SUCCÈS MATÉRIEL D3D12 : Mesh PSO DXIL SM 6.6 MS depth-only accepté (ms=%d, pso=0x%X)", len(msBC), meshDepthPSO)
 	}
 }
