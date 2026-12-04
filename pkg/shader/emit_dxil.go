@@ -121,8 +121,16 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	} else if stg == dxil.StagePS {
 		sh.Inputs = toDXILSig(inSig, false)
 		if len(outSig) > 0 {
-			sh.Outputs = toDXILSig(outSig, true)
-		} else {
+			rawOuts := toDXILSig(outSig, true)
+			filtered := make([]dxil.SigElement, 0, len(rawOuts))
+			for _, el := range rawOuts {
+				if el.Kind == 16 && el.Row < 4 {
+					filtered = append(filtered, el)
+				}
+			}
+			sh.Outputs = filtered
+		}
+		if len(sh.Outputs) == 0 {
 			sh.Outputs = []dxil.SigElement{
 				{Name: "SV_Target", Index: 0, Kind: 16, Comp: 9, Interp: 0, HasRow: true, Row: 0, Col: 0, Cols: 4, Usage: 0xF},
 			}
@@ -442,7 +450,11 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		vReg[1] = sh.ThreadIDInGroup(b, 1)
 		vReg[2] = sh.ThreadIDInGroup(b, 2)
 		vReg[5] = m.Bin(b, dxil.BinMul, sh.GroupID(b, 0), m.I32(128))
-		sReg[3] = m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinLShr, vReg[0], m.I32(5)), m.I32(24))
+		waveShift := uint32(5)
+		if prog.Wave64 {
+			waveShift = 6
+		}
+		sReg[3] = m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinLShr, vReg[0], m.I32(waveShift)), m.I32(24))
 		if !loadLayoutUserData() {
 			for i := uint32(0); i < 16; i++ {
 				if userDataLiveIn[i] && userBase+i < 106 {
@@ -1447,20 +1459,122 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				case 0x03, 0x0F, 0x17:
 					n = 4
 				}
+				// MTBUF (tbuffer_load_format_*) : décompression matérielle des formats sommets GFX10
+				// (8_8_8_8_UNORM, 16_16_16_16_UNORM/SNORM/FLOAT, 10_10_10_2_UNORM, 11_11_10_FLOAT, etc.).
+				var mtBits []uint32
+				var mtNum uint8
+				if ins.Encoding == EncMTBUF {
+					mtFmt := (ins.Word0 >> 19) & 0x7F
+					mtBits, mtNum = gfx10BufferFormat(mtFmt)
+				}
+				loadWords := n
+				var subByteOff dxil.V
+				subDword := false
+				if len(mtBits) > 0 {
+					totalBits := uint32(0)
+					for _, bw := range mtBits {
+						totalBits += bw
+					}
+					if totalBits < 32 {
+						loadWords = 1
+						subDword = true
+						subByteOff = m.Bin(b, dxil.BinAnd, offVal, m.I32(3))
+						offVal = m.Bin(b, dxil.BinAnd, offVal, m.I32(0xFFFFFFFC))
+					} else {
+						loadWords = totalBits / 32
+						if loadWords > 4 {
+							loadWords = 4
+						}
+					}
+				}
 				h := sh.CreateHandleFromHeap(b, heapIdx, false, nonUni, 11, 0)
-				loaded := sh.RawBufferLoadI32(b, h, offVal, uint8((1<<n)-1))
+				loaded := sh.RawBufferLoadI32(b, h, offVal, uint8((1<<loadWords)-1))
+				var rawWords [4]dxil.V
 				if baseS := srsrc * 4; baseS+1 < 106 && !sDescValid[baseS] {
 					// V# construit en place dans s[baseS:baseS+3] (Root SRV/CBV 64-bit : vaLo=s[baseS], vaHi=s[baseS+1]&0xFFFF)
 					hiRaw := m.Bin(b, dxil.BinAnd, sReg[baseS+1], m.I32(0xFFFF))
 					vaLo, vaHi := addVA(sReg[baseS], hiRaw, offVal)
 					hasPtr := m.Bin(b, dxil.BinAnd, m.Cmp(b, dxil.PredNE, vaHi, zeroI32), m.Cmp(b, dxil.PredULTI, vaHi, m.I32(0x100)))
-					ptVals := loadFromGuestVA(vaLo, vaHi, n)
+					ptVals := loadFromGuestVA(vaLo, vaHi, loadWords)
+					for k := uint32(0); k < loadWords; k++ {
+						rawWords[k] = m.Select(b, hasPtr, ptVals[k], loaded[k])
+					}
+				} else {
+					for k := uint32(0); k < loadWords; k++ {
+						rawWords[k] = loaded[k]
+					}
+				}
+				if subDword {
+					shBits := m.Bin(b, dxil.BinShl, subByteOff, m.I32(3))
+					rawWords[0] = m.Bin(b, dxil.BinLShr, rawWords[0], shBits)
+				}
+				if len(mtBits) > 0 {
+					// Dépaquetage exact canal par canal selon UfmtGFX10 (0=Unorm, 1=Snorm, 2=Uscaled, 3=Sscaled, 4=Uint, 5=Sint, 6=Float)
+					bitPos := uint32(0)
 					for k := uint32(0); k < n; k++ {
-						writeV((vdata+k)&0xFF, m.Select(b, hasPtr, ptVals[k], loaded[k]))
+						var val dxil.V
+						if int(k) < len(mtBits) {
+							bw := mtBits[k]
+							word := rawWords[bitPos/32]
+							field := word
+							if bw < 32 {
+								field = m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, word, m.I32(bitPos%32)), m.I32((1<<bw)-1))
+							}
+							bitPos += bw
+							signExt := func() dxil.V {
+								if bw == 32 {
+									return field
+								}
+								shAmt := m.I32(32 - bw)
+								return m.Bin(b, dxil.BinAShr, m.Bin(b, dxil.BinShl, field, shAmt), shAmt)
+							}
+							switch mtNum {
+							case 0: // Unorm
+								f := m.Cast(b, dxil.CastUiToFp, field, sh.T.F32)
+								invMax := float32(1.0 / float64((uint64(1)<<bw)-1))
+								val = asI32(m.Bin(b, dxil.BinMul, f, m.F32(invMax)))
+							case 1: // Snorm
+								s := signExt()
+								f := m.Cast(b, dxil.CastSiToFp, s, sh.T.F32)
+								invMax := float32(1.0 / float64((uint64(1)<<(bw-1))-1))
+								q := m.Bin(b, dxil.BinMul, f, m.F32(invMax))
+								negOne := m.F32(-1.0)
+								q = m.Select(b, m.Cmp(b, dxil.PredOLT, q, negOne), negOne, q)
+								q = m.Select(b, m.Cmp(b, dxil.PredOGT, q, oneF32), oneF32, q)
+								val = asI32(q)
+							case 2: // Uscaled
+								val = asI32(m.Cast(b, dxil.CastUiToFp, field, sh.T.F32))
+							case 3: // Sscaled
+								val = asI32(m.Cast(b, dxil.CastSiToFp, signExt(), sh.T.F32))
+							case 4: // Uint
+								val = field
+							case 5: // Sint
+								val = signExt()
+							case 6: // Float (32-bit, 16-bit half, 11-bit, 10-bit)
+								if bw == 32 {
+									val = field
+								} else {
+									h16 := field
+									if bw < 16 {
+										h16 = m.Bin(b, dxil.BinShl, field, m.I32(15-bw))
+									}
+									val = asI32(sh.LegacyF16ToF32(b, h16))
+								}
+							}
+						} else if k == 3 {
+							if mtNum == 4 || mtNum == 5 {
+								val = oneI32
+							} else {
+								val = asI32(oneF32)
+							}
+						} else {
+							val = zeroI32
+						}
+						writeV((vdata+k)&0xFF, val)
 					}
 				} else {
 					for k := uint32(0); k < n; k++ {
-						writeV((vdata+k)&0xFF, loaded[k])
+						writeV((vdata+k)&0xFF, rawWords[k])
 					}
 				}
 				ok = true
@@ -1518,11 +1632,13 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			vaddr := ins.Word1 & 0xFF
 			vdata := (ins.Word1 >> 8) & 0xFF
 			srsrc := (ins.Word1 >> 16) & 0x1F
-			u := asF32(vReg[vaddr])
-			v := asF32(vReg[(vaddr+1)&0xFF])
+			coordX := vReg[vaddr]
+			coordY := vReg[(vaddr+1)&0xFF]
 			if ins.Size == 12 {
-				v = asF32(vReg[ins.Literal&0xFF])
+				coordY = vReg[ins.Literal&0xFF]
 			}
+			u := asF32(coordX)
+			v := asF32(coordY)
 			if op >= 0x08 && op <= 0x0F { // image_store
 				uavIdx := m.I32(srsrc)
 				nonUni := false
@@ -1533,18 +1649,20 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					nonUni = true
 				}
 				uavH := sh.CreateHandleFromHeap(b, uavIdx, false, nonUni, 2|0x1000, 9)
-				sh.TextureStoreF32(b, uavH, vReg[vaddr], vReg[(vaddr+1)&0xFF],
+				sh.TextureStoreF32(b, uavH, coordX, coordY,
 					asF32(vReg[vdata]), asF32(vReg[(vdata+1)&0xFF]), asF32(vReg[(vdata+2)&0xFF]), asF32(vReg[(vdata+3)&0xFF]), uint8(dmask))
 				ok = true
 			} else {
-				// Compute Shaders (Deferred Lighting, Exposure, Bloom, Tonemap) lisent leurs textures/G-Buffers
-				// directement dans ResourceDescriptorHeap[] (via sDescValid), car t0..t3 est nul en Compute.
-				// Pixel Shaders conservent t0..t3 + s0 pour les 4 premières textures (UI/artworks/blit) et bindless au-delà.
+				// Compute Shaders et Pixel Shaders lisent leurs textures/G-Buffers directement dans
+				// ResourceDescriptorHeap[] dès que le descripteur T# provient d'une table Bindless (sDescValid),
+				// et conservent t0..t3 + s0 en repli statique (UI/artworks/blit sans sDescValid).
 				var texH, smpH dxil.V
-				if stg == dxil.StageCS {
+				baseS := srsrc * 4
+				useBindless := stg == dxil.StageCS || (baseS < 106 && sDescValid[baseS])
+				if useBindless {
 					texIdx := m.I32(srsrc)
 					nonUni := false
-					if baseS := srsrc * 4; baseS < 106 && sDescValid[baseS] {
+					if baseS < 106 && sDescValid[baseS] {
 						heapOff := m.Bin(b, dxil.BinAdd, sReg[sDescBase[baseS]], m.I32(sDescOff[baseS]))
 						rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
 						texIdx = m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
@@ -1561,7 +1679,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				}
 				var sampled [4]dxil.V
 				if op == 0x00 || op == 0x01 { // image_load
-					sampled = sh.TextureLoadF32(b, texH, zeroI32, vReg[vaddr], vReg[(vaddr+1)&0xFF])
+					sampled = sh.TextureLoadF32(b, texH, zeroI32, coordX, coordY)
 				} else if op == 0x24 || op == 0x25 { // image_sample_l / _lz
 					sampled = sh.SampleLevelF32(b, texH, smpH, u, v, zeroF32)
 				} else {
@@ -1659,19 +1777,32 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			case target == 12: // pos0
 				for c := 0; c < 4; c++ {
 					if (en>>c)&1 != 0 {
-						expPos[c] = asF32(vReg[vsrc[c]])
+						val := asF32(vReg[vsrc[c]])
+						if execStaticTrue {
+							expPos[c] = val
+						} else {
+							expPos[c] = m.Select(b, execMask, val, expPos[c])
+						}
 					}
 				}
 			case target >= 32 && target < 40: // param0..7
 				p := target - 32
 				for c := 0; c < 4; c++ {
 					if (en>>c)&1 != 0 {
-						expParam[p][c] = asF32(vReg[vsrc[c]])
+						val := asF32(vReg[vsrc[c]])
+						if execStaticTrue {
+							expParam[p][c] = val
+						} else {
+							expParam[p][c] = m.Select(b, execMask, val, expParam[p][c])
+						}
 					}
 				}
 			case target == 20 && stg == dxil.StageMS: // exp prim (NGG/Mesh : 3 indices 9-bit dans vsrc[0], bit 31 = cull)
 				packed := vReg[vsrc[0]]
 				culled := m.Cmp(b, dxil.PredSLT, packed, zeroI32)
+				if !execStaticTrue {
+					culled = m.Bin(b, dxil.BinOr, culled, m.Bin(b, dxil.BinXor, execMask, trueB))
+				}
 				i0 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, packed, m.I32(127)))
 				i1 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(10)), m.I32(127)))
 				i2 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(20)), m.I32(127)))
@@ -1679,7 +1810,12 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			case target < 4: // mrt0..3
 				for c := 0; c < 4; c++ {
 					if (en>>c)&1 != 0 {
-						expMRT[target][c] = asF32(vReg[vsrc[c]])
+						val := asF32(vReg[vsrc[c]])
+						if execStaticTrue {
+							expMRT[target][c] = val
+						} else {
+							expMRT[target][c] = m.Select(b, execMask, val, expMRT[target][c])
+						}
 					}
 				}
 			}
@@ -1925,7 +2061,11 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				src = [4]dxil.V{zeroF32, zeroF32, zeroF32, zeroF32}
 			}
 			for col := uint8(0); col < el.Cols; col++ {
-				sh.StoreOutputF32(b, uint32(sigID), zeroI32, col, src[col])
+				if el.Comp != 9 {
+					sh.StoreOutputI32(b, uint32(sigID), zeroI32, col, asI32(src[col]))
+				} else {
+					sh.StoreOutputF32(b, uint32(sigID), zeroI32, col, src[col])
+				}
 			}
 		}
 	} else if stg == dxil.StageMS {
@@ -1941,17 +2081,25 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				src = [4]dxil.V{zeroF32, zeroF32, zeroF32, zeroF32}
 			}
 			for col := uint8(0); col < el.Cols; col++ {
-				sh.StoreVertexOutput(b, uint32(sigID), zeroI32, col, src[col], meshTid)
+				if el.Comp != 9 {
+					sh.StoreVertexOutputI32(b, uint32(sigID), zeroI32, col, asI32(src[col]), meshTid)
+				} else {
+					sh.StoreVertexOutput(b, uint32(sigID), zeroI32, col, src[col], meshTid)
+				}
 			}
 		}
 	} else if stg == dxil.StagePS {
 		for sigID, el := range sh.Outputs {
-			rt := sigID
-			if rt >= 4 {
+			rt := int(el.Row)
+			if rt < 0 || rt >= 4 {
 				rt = 0
 			}
 			for col := uint8(0); col < el.Cols; col++ {
-				sh.StoreOutputF32(b, uint32(sigID), zeroI32, col, expMRT[rt][col])
+				if el.Comp != 9 {
+					sh.StoreOutputI32(b, uint32(sigID), zeroI32, col, asI32(expMRT[rt][col]))
+				} else {
+					sh.StoreOutputF32(b, uint32(sigID), zeroI32, col, expMRT[rt][col])
+				}
 			}
 		}
 	}
@@ -2020,4 +2168,43 @@ func semanticKind(name string) uint8 {
 	default:
 		return 0
 	}
+}
+
+// gfx10BufferFormat décode le numéro de format MTBUF (UfmtGFX10 / SIDefines.h) en largeurs de canaux (en bits)
+// et type numérique : 0=Unorm, 1=Snorm, 2=Uscaled, 3=Sscaled, 4=Uint, 5=Sint, 6=Float.
+func gfx10BufferFormat(format uint32) ([]uint32, uint8) {
+	if format == 0 {
+		return nil, 0
+	}
+	norm := []uint8{0, 1, 2, 3, 4, 5}
+	all := []uint8{0, 1, 2, 3, 4, 5, 6}
+	wide := []uint8{4, 5, 6}
+	type fam struct {
+		bits []uint32
+		nums []uint8
+	}
+	families := [...]fam{
+		{[]uint32{8}, norm},
+		{[]uint32{16}, all},
+		{[]uint32{8, 8}, norm},
+		{[]uint32{32}, wide},
+		{[]uint32{16, 16}, all},
+		{[]uint32{11, 11, 10}, all},
+		{[]uint32{10, 11, 11}, all},
+		{[]uint32{2, 10, 10, 10}, norm},
+		{[]uint32{10, 10, 10, 2}, norm},
+		{[]uint32{8, 8, 8, 8}, norm},
+		{[]uint32{32, 32}, wide},
+		{[]uint32{16, 16, 16, 16}, all},
+		{[]uint32{32, 32, 32}, wide},
+		{[]uint32{32, 32, 32, 32}, wide},
+	}
+	n := int(format - 1)
+	for _, f := range families {
+		if n < len(f.nums) {
+			return f.bits, f.nums[n]
+		}
+		n -= len(f.nums)
+	}
+	return nil, 0
 }

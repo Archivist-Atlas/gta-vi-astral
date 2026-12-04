@@ -142,10 +142,10 @@ type cmdListState struct {
 	isDXIL       bool
 	hostCSPSO    uintptr
 	hostMeshPSO  uintptr
-	vbVA        uintptr
-	vbSize      uint32
-	vbStride    uint32
-	extraVBs    [3]struct {
+	vbVA         uintptr
+	vbSize       uint32
+	vbStride     uint32
+	extraVBs     [3]struct {
 		va     uintptr
 		size   uint32
 		stride uint32
@@ -325,74 +325,74 @@ type guestHeapInfo struct {
 
 // d3d12xState centralise les objets COM Xbox Series D3D12.X créés pendant le boot.
 type d3d12xState struct {
-	mu                      sync.Mutex
-	deviceObj               uintptr
-	nextHeapBase            atomic.Uint64
-	nextGPUAddr             atomic.Uint64
-	fenceWaiters            map[uintptr][]fenceWaiter
-	heapBases               map[uintptr]uint64
-	heapInfos               map[uintptr]guestHeapInfo
+	mu           sync.Mutex
+	deviceObj    uintptr
+	nextHeapBase atomic.Uint64
+	nextGPUAddr  atomic.Uint64
+	fenceWaiters map[uintptr][]fenceWaiter
+	heapBases    map[uintptr]uint64
+	heapInfos    map[uintptr]guestHeapInfo
 	// Toujours conserver le plus grand heap CBV/SRV/UAV shader-visible (le heap 3D principal)
 	// pour éviter qu'une liste de commandes HUD (4 096 descripteurs) n'écrase le heap 3D à la fin de la trame !
-	primaryBindlessBase  uintptr
-	primaryBindlessCount uint32
+	primaryBindlessBase     uintptr
+	primaryBindlessCount    uint32
 	activeBindlessHeapBase  uintptr
 	activeBindlessHeapCount uint32
-	resGPUAddrs     map[uintptr]uint64
-	resDescs        map[uintptr]xgResourceDesc
-	rtvResources    map[uintptr]uintptr
-	cmdSigs         map[uintptr]cmdSigDesc
-	rootSigOffsets  map[uintptr][]uint32
-	psos            map[uintptr]*guestPSO
-	dxbcBlobs       map[[16]byte][]byte
-	gfxPSOCache     map[gfxPSOKey]compiledGfxEntry
-	csPSOCache      map[[16]byte]uintptr
-	meshPSOCache    map[[32]byte]compiledGfxEntry
-	gfxInFlight     map[gfxPSOKey]struct{}
-	csInFlight      map[[16]byte]struct{}
-	meshInFlight    map[[32]byte]struct{}
-	uniqueVS        map[[16]byte]struct{}
-	uniquePS        map[[16]byte]struct{}
-	uniqueMS        map[[16]byte]struct{}
-	uniqueCS        map[[16]byte]struct{}
-	listStates      map[uintptr]*cmdListState
-	frameDispatches []gpu.HostDispatchPass
-	frameDraws      []gpu.HostDrawPass
-	listDraws       map[uintptr][]gpu.HostDrawPass
-	listOps         map[uintptr][]pendingListOp
-	frameTexCache   map[uint64]*gpu.HostTextureUpload
-	yuvPlanePool    map[uint64][]byte
-	rtvSeenVAs      map[uint64]bool
-	lastClearColor  [4]float32
-	hasClearColor   bool
-	queuesCreated   atomic.Int64
-	listsCreated    atomic.Int64
-	fencesCreated   atomic.Int64
-	heapsCreated    atomic.Int64
-	resCreated      atomic.Int64
-	psoCreated      atomic.Int64
-	gfxPSOCreated   atomic.Int64
-	meshPSOCreated  atomic.Int64
-	csPSOCreated    atomic.Int64
-	compiledGfx     atomic.Int64
-	compiledMesh    atomic.Int64
-	compiledCS      atomic.Int64
-	gfxCacheHits    atomic.Int64
-	csCacheHits     atomic.Int64
-	meshCacheHits   atomic.Int64
-	execListsCount  atomic.Uint64
-	drawCalls       atomic.Uint64
-	dispatchCalls   atomic.Uint64
-	clearRTVCalls   atomic.Uint64
-	profDrawNs      atomic.Int64
-	profIndirectNs  atomic.Int64
-	profSetRootNs   atomic.Int64
-	profSetPSONs    atomic.Int64
-	profExecNs      atomic.Int64
-	profCopyNs      atomic.Int64
-	profWaitFrameNs atomic.Int64
-	profBindlessNs  atomic.Int64
-	profPresentNs   atomic.Int64
+	resGPUAddrs             map[uintptr]uint64
+	resDescs                map[uintptr]xgResourceDesc
+	rtvResources            map[uintptr]uintptr
+	cmdSigs                 map[uintptr]cmdSigDesc
+	rootSigOffsets          map[uintptr][]uint32
+	psos                    map[uintptr]*guestPSO
+	dxbcBlobs               map[[16]byte][]byte
+	gfxPSOCache             map[gfxPSOKey]compiledGfxEntry
+	csPSOCache              map[[16]byte]uintptr
+	meshPSOCache            map[[32]byte]compiledGfxEntry
+	gfxInFlight             map[gfxPSOKey]struct{}
+	csInFlight              map[[16]byte]struct{}
+	meshInFlight            map[[32]byte]struct{}
+	uniqueVS                map[[16]byte]struct{}
+	uniquePS                map[[16]byte]struct{}
+	uniqueMS                map[[16]byte]struct{}
+	uniqueCS                map[[16]byte]struct{}
+	listStates              map[uintptr]*cmdListState
+	frameDispatches         []gpu.HostDispatchPass
+	frameDraws              []gpu.HostDrawPass
+	listDraws               map[uintptr][]gpu.HostDrawPass
+	listOps                 map[uintptr][]pendingListOp
+	frameTexCache           map[uint64]*gpu.HostTextureUpload
+	yuvPlanePool            map[uint64][]byte
+	rtvSeenVAs              map[uint64]bool
+	lastClearColor          [4]float32
+	hasClearColor           bool
+	queuesCreated           atomic.Int64
+	listsCreated            atomic.Int64
+	fencesCreated           atomic.Int64
+	heapsCreated            atomic.Int64
+	resCreated              atomic.Int64
+	psoCreated              atomic.Int64
+	gfxPSOCreated           atomic.Int64
+	meshPSOCreated          atomic.Int64
+	csPSOCreated            atomic.Int64
+	compiledGfx             atomic.Int64
+	compiledMesh            atomic.Int64
+	compiledCS              atomic.Int64
+	gfxCacheHits            atomic.Int64
+	csCacheHits             atomic.Int64
+	meshCacheHits           atomic.Int64
+	execListsCount          atomic.Uint64
+	drawCalls               atomic.Uint64
+	dispatchCalls           atomic.Uint64
+	clearRTVCalls           atomic.Uint64
+	profDrawNs              atomic.Int64
+	profIndirectNs          atomic.Int64
+	profSetRootNs           atomic.Int64
+	profSetPSONs            atomic.Int64
+	profExecNs              atomic.Int64
+	profCopyNs              atomic.Int64
+	profWaitFrameNs         atomic.Int64
+	profBindlessNs          atomic.Int64
+	profPresentNs           atomic.Int64
 }
 
 func (st *d3d12xState) getListStateLocked(cmdList uintptr) *cmdListState {
@@ -1666,9 +1666,6 @@ func newD3D12XDevice() uintptr {
 				if err != nil || csDX == nil || len(csDX.Bytecode) == 0 {
 					return
 				}
-				if os.Getenv("ASTRAL_DUMP_SHADERS") == "1" && csDX.TotalInsts >= 2000 && csDumpOnce.CompareAndSwap(false, true) {
-					dumpNativeProg(os.TempDir()+"\\astral_cs_dump.txt", csProgs[0], csDX)
-				}
 				hPSO, cerr := gpu.CreateHostComputePSOFromDXIL(csDX.Bytecode)
 				if cerr != nil || hPSO == 0 {
 					slog.Warn("Compute DXIL SM 6.6 rejeté",
@@ -1771,9 +1768,6 @@ func newD3D12XDevice() uintptr {
 				msDX, merr := shader.EmitDXILCached(msData, msC, msProg)
 				if merr != nil || msDX == nil || len(msDX.Bytecode) == 0 {
 					return
-				}
-				if os.Getenv("ASTRAL_DUMP_SHADERS") == "1" && msDX.TotalInsts >= 200 && msDumpOnce.CompareAndSwap(false, true) {
-					dumpNativeProg(os.TempDir()+"\\astral_ms_dump.txt", msProg, msDX)
 				}
 				var psBC []byte
 				var psDX *shader.EmittedDXIL
@@ -2301,7 +2295,7 @@ func newD3D12XDevice() uintptr {
 				ls.gfxUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
 			}
 			st.mu.Unlock()
-			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 65536)
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 262144)
 		}
 		if gpuTrace && c <= 8 {
 			slog.Info("GPU_TRACE SetGraphicsRootSRV", "n", c, "rootIdx", uint32(rootIdx), "gpuVA", fmt.Sprintf("0x%X", gpuVA))
@@ -2611,11 +2605,12 @@ func newD3D12XDevice() uintptr {
 				ls.csUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
 			}
 			st.mu.Unlock()
-			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 65536)
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 262144)
 		}
 		return 0
 	})
 	var indirectDrawOnce atomic.Bool
+	var indirectMeshOnce atomic.Bool
 	var indirectSkipLogs atomic.Int32
 	cbListExecuteIndirect := syscall.NewCallback(func(this, sig, maxCount, argBuf, argOff, countBuf, countOff uintptr) uintptr {
 		t0 := time.Now()
@@ -2631,7 +2626,7 @@ func newD3D12XDevice() uintptr {
 			cntBase = st.resGPUAddrs[countBuf]
 		}
 		st.mu.Unlock()
-		if !hasSig || !cs.valid || (cs.kind != 0 && cs.kind != 1 && cs.kind != 2) || argBase == 0 {
+		if !hasSig || !cs.valid || (cs.kind != 0 && cs.kind != 1 && cs.kind != 2 && cs.kind != 10) || argBase == 0 {
 			if indirectSkipLogs.Add(1) <= 8 {
 				slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect ignoré",
 					"sig", fmt.Sprintf("0x%X", sig), "hasSig", hasSig, "valid", cs.valid, "kind", cs.kind,
@@ -2671,7 +2666,7 @@ func newD3D12XDevice() uintptr {
 		elemNeed := uint64(20)
 		if cs.kind == 0 {
 			elemNeed = 16
-		} else if cs.kind == 2 {
+		} else if cs.kind == 2 || cs.kind == 10 {
 			elemNeed = 12
 		}
 		totalSpan := uint64(cnt-1)*stride + uint64(cs.argOffset) + elemNeed
@@ -2706,13 +2701,91 @@ func newD3D12XDevice() uintptr {
 					st.mu.Lock()
 					ls := st.getListStateLocked(this)
 					if ls.hostCSPSO != 0 && len(st.listDraws[this]) < 4096 {
-						st.listDraws[this] = append(st.listDraws[this], gpu.HostDrawPass{
+						dp := gpu.HostDrawPass{
 							IsCompute: true, MeshX: gx, MeshY: gy, MeshZ: gz, HostPSO: ls.hostCSPSO, UserData: ls.csUserData,
-						})
+						}
+						csVA, csSz := ls.csRootVA, ls.csRootSize
+						if csVA < 0x10000 {
+							csVA, csSz = ls.rootVA, ls.rootSize
+						}
+						if csVA >= 0x10000 {
+							if csSz < 256 {
+								csSz = 256
+							}
+							if csSz > 4096 {
+								csSz = 4096
+							}
+							if isGuestReadable(csVA, uint64(csSz)) {
+								dp.CBData = make([]byte, csSz)
+								copy(dp.CBData, unsafe.Slice((*byte)(osPtr(csVA)), csSz))
+							}
+						}
+						st.listDraws[this] = append(st.listDraws[this], dp)
 					}
 					st.mu.Unlock()
 					if indirectDrawOnce.CompareAndSwap(false, true) {
 						slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif", "kind", "DISPATCH", "count", cnt, "x", gx, "y", gy, "z", gz)
+					}
+				}
+			} else if cs.kind == 10 { // DISPATCH_MESH (12 octets : x, y, z)
+				gx := *(*uint32)(osPtr(ea + 0))
+				gy := *(*uint32)(osPtr(ea + 4))
+				gz := *(*uint32)(osPtr(ea + 8))
+				if gx > 0 && gx <= 65536 && gy > 0 && gy <= 65536 && gz > 0 && gz <= 65536 {
+					st.drawCalls.Add(1)
+					st.mu.Lock()
+					ls := st.getListStateLocked(this)
+					if ls.hostMeshPSO == 0 && ls.meshGuestPSO != nil && ls.meshGuestPSO.hasMS {
+						gp := ls.meshGuestPSO
+						if gp.hostPSO == 0 {
+							var mk [32]byte
+							copy(mk[0:16], gp.msHash[:])
+							if gp.hasPS {
+								copy(mk[16:32], gp.psHash[:])
+							}
+							if cm, ok := st.meshPSOCache[mk]; ok && cm.hostPSO != 0 {
+								gp.hostPSO = cm.hostPSO
+								gp.isDXIL = true
+							}
+						}
+						if gp.hostPSO != 0 {
+							ls.hostMeshPSO = gp.hostPSO
+						}
+					}
+					if ls.hostMeshPSO != 0 && len(st.listDraws[this]) < 4096 {
+						pass := gpu.HostDrawPass{
+							IsMesh:         true,
+							IsDepthOnly:    ls.rtvCount == 0 && ls.rtvVA == 0 && ls.meshGuestPSO != nil && !ls.meshGuestPSO.hasPS,
+							MeshX:          gx,
+							MeshY:          gy,
+							MeshZ:          gz,
+							HasDSV:         ls.hasDSV,
+							HostPSO:        ls.hostMeshPSO,
+							IsDXIL:         true,
+							TargetVA:       ls.rtvVA,
+							ExtraTargetVAs: ls.extraRTVVAs,
+							NumTargets:     ls.rtvCount,
+							SRVGuestVA:     ls.srvVA,
+							UserData:       ls.gfxUserData,
+						}
+						if ls.rootVA >= 0x10000 {
+							cbLen := ls.rootSize
+							if cbLen < 1024 {
+								cbLen = 1024
+							}
+							if cbLen > 16384 {
+								cbLen = 16384
+							}
+							if avail := guestReadableLen(ls.rootVA, uint64(cbLen)); avail > 0 {
+								pass.CBData = make([]byte, avail)
+								copy(pass.CBData, unsafe.Slice((*byte)(osPtr(ls.rootVA)), avail))
+							}
+						}
+						st.listDraws[this] = append(st.listDraws[this], pass)
+					}
+					st.mu.Unlock()
+					if indirectMeshOnce.CompareAndSwap(false, true) {
+						slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif", "kind", "DISPATCH_MESH", "count", cnt, "x", gx, "y", gy, "z", gz)
 					}
 				}
 			} else { // DRAW_INDEXED (20 octets)
@@ -4037,35 +4110,14 @@ func newD3D12XDevice() uintptr {
 			st.mu.Unlock()
 		}
 		fmtID := d.Format
-		bufW := uint32(d.Width)
 		if descPtr >= 0x10000 {
 			if vf := *(*uint32)(osPtr(descPtr)); vf != 0 {
 				fmtID = vf
 			}
-			if viewDim := *(*uint32)(osPtr(descPtr + 4)); viewDim == 1 { // D3D12_SRV_DIMENSION_BUFFER
-				firstElem := *(*uint64)(osPtr(descPtr + 16))
-				numElems := *(*uint32)(osPtr(descPtr + 24))
-				stride := *(*uint32)(osPtr(descPtr + 28))
-				elemBytes := uint64(stride)
-				if elemBytes == 0 {
-					elemBytes = 4
-				}
-				if va >= 0x10000 {
-					va += firstElem * elemBytes
-				}
-				if numElems > 0 {
-					sz64 := uint64(numElems) * elemBytes
-					if sz64 > 0xFFFFFFFF {
-						sz64 = 0xFFFFFFFF
-					}
-					bufW = uint32(sz64)
-				}
-				d.Dimension = 1
-			}
 		}
-		writeSRV2(handle, va, bufW, d.Height, fmtID, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
-		if d.Dimension == 1 && va >= 0x10000 && bufW > 0 {
-			gpu.RegisterHostGPUBuffer(va, uint64(bufW))
+		writeSRV2(handle, va, uint32(d.Width), d.Height, fmtID, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
+		if d.Dimension == 1 && va >= 0x10000 && d.Width > 0 {
+			gpu.RegisterHostGPUBuffer(va, d.Width)
 		}
 		return 0
 	})
@@ -4076,38 +4128,17 @@ func newD3D12XDevice() uintptr {
 			d = *(*xgResourceDesc)(osPtr(resDescPtr))
 		}
 		var va uint64
-		bufW := uint32(d.Width)
 		if srvDescPtr >= 0x10000 {
 			// Sur Xbox Series (CreatePlacedShaderResourceView, slot 70 / 0x230), l'adresse GPU 64-bit
 			// est stockée dans srvDescPtr + 40 (desc[10..11]), juste après les 40 octets D3D12_SHADER_RESOURCE_VIEW_DESC.
 			va = *(*uint64)(osPtr(srvDescPtr + 40))
-			if viewDim := *(*uint32)(osPtr(srvDescPtr + 4)); viewDim == 1 { // D3D12_SRV_DIMENSION_BUFFER
-				firstElem := *(*uint64)(osPtr(srvDescPtr + 16))
-				numElems := *(*uint32)(osPtr(srvDescPtr + 24))
-				stride := *(*uint32)(osPtr(srvDescPtr + 28))
-				elemBytes := uint64(stride)
-				if elemBytes == 0 {
-					elemBytes = 4
-				}
-				if va >= 0x10000 {
-					va += firstElem * elemBytes
-				}
-				if numElems > 0 {
-					sz64 := uint64(numElems) * elemBytes
-					if sz64 > 0xFFFFFFFF {
-						sz64 = 0xFFFFFFFF
-					}
-					bufW = uint32(sz64)
-				}
-				d.Dimension = 1
-			}
 		}
 		if gpuTrace && n <= 6 && d.Dimension == 3 {
 			slog.Info("GPU_TRACE CreatePlacedSRV(Tex2D)", "n", n, "va", fmt.Sprintf("0x%X", va), "w", d.Width, "h", d.Height, "fmt", d.Format, "layout", fmt.Sprintf("0x%X", d.Layout))
 		}
-		writeSRV2(handle, va, bufW, d.Height, d.Format, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
-		if d.Dimension == 1 && va >= 0x10000 && bufW > 0 {
-			gpu.RegisterHostGPUBuffer(va, uint64(bufW))
+		writeSRV2(handle, va, uint32(d.Width), d.Height, d.Format, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
+		if d.Dimension == 1 && va >= 0x10000 && d.Width > 0 {
+			gpu.RegisterHostGPUBuffer(va, d.Width)
 		}
 		return 0
 	})
@@ -4115,42 +4146,16 @@ func newD3D12XDevice() uintptr {
 		slog.Debug("D3D12DeviceX!CreateUAV", "res", fmt.Sprintf("0x%X", res), "handle", fmt.Sprintf("0x%X", handle))
 		if handle >= 0x10000 {
 			var va uint64
-			var dim uint32
 			if res != 0 {
 				st.mu.Lock()
 				va = st.resGPUAddrs[res]
-				dim = st.resDescs[res].Dimension
 				st.mu.Unlock()
 			}
 			*(*uint32)(osPtr(handle + 0)) = 0x55415631 // "UAV1"
-			*(*uint32)(osPtr(handle + 4)) = dim
+			*(*uint32)(osPtr(handle + 4)) = 1
 			*(*uintptr)(osPtr(handle + 8)) = res
 			*(*uintptr)(osPtr(handle + 16)) = counter
 			*(*uint64)(osPtr(handle + 24)) = va
-		}
-		return 0
-	})
-	var placedUAVCount atomic.Uint64
-	cbCreatePlacedUAV := syscall.NewCallback(func(this, resDescPtr, uavDescPtr, handle uintptr) uintptr {
-		n := placedUAVCount.Add(1)
-		if handle >= 0x10000 {
-			var d xgResourceDesc
-			if resDescPtr >= 0x10000 {
-				d = *(*xgResourceDesc)(osPtr(resDescPtr))
-			}
-			var va uint64
-			if uavDescPtr >= 0x10000 {
-				// Même ABI Xbox Series que CreatePlacedSRV (slot 70) : VA GPU 64-bit en uavDescPtr + 40
-				va = *(*uint64)(osPtr(uavDescPtr + 40))
-			}
-			*(*uint32)(osPtr(handle + 0)) = 0x55415631 // "UAV1"
-			*(*uint32)(osPtr(handle + 4)) = d.Dimension
-			*(*uintptr)(osPtr(handle + 8)) = 0
-			*(*uintptr)(osPtr(handle + 16)) = 0
-			*(*uint64)(osPtr(handle + 24)) = va
-			if n <= 6 {
-				slog.Info("D3D12DeviceX!CreatePlacedUAV (#71) actif", "n", n, "va", fmt.Sprintf("0x%X", va), "dim", d.Dimension, "w", d.Width, "h", d.Height, "fmt", d.Format)
-			}
 		}
 		return 0
 	})
@@ -4302,7 +4307,7 @@ func newD3D12XDevice() uintptr {
 		67:  cbDeserializePSOX,   // DeserializeComputePipelineStateX
 		69:  cbOK,                // Debug filter
 		70:  cbCreatePlacedSRV,
-		71:  cbCreatePlacedUAV,
+		71:  logOK("CreatePlacedUAV"),
 		73:  cbCreateListX, // CreateCommandListX
 		74:  cbRegisterPagePool,
 		75:  logOK("UnregisterPagePool"),
@@ -4327,39 +4332,13 @@ func newD3D12XDevice() uintptr {
 	return st.deviceObj
 }
 
-var (
-	msDumpOnce atomic.Bool
-	csDumpOnce atomic.Bool
-)
-
-func dumpNativeProg(path string, prog shader.NativeProgram, out *shader.EmittedDXIL) {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "stage=%s wave64=%v vgprs=%d sgprs=%d lds=%d rsrc2=0x%X tg=%v total=%d lowered=%d unsup=%d missing=%v\n",
-		prog.Stage, prog.Wave64, prog.VGPRs, prog.SGPRs, prog.LDSBytes, prog.ComputeRsrc2, prog.ThreadGroup,
-		out.TotalInsts, out.LoweredInsts, out.UnsupportedOps, out.MissingOps)
-	fmt.Fprintf(&sb, "Layout (%d):\n", len(prog.Layout))
-	for i, l := range prog.Layout {
-		fmt.Fprintf(&sb, "  [%d] type=%d slot=%d firstUD=%d sgprs=%d baseReg=%d tblOff=%d\n",
-			i, l.RootType, l.RootSlot, l.FirstUserDword, l.UserSGPRs, l.BaseRegister, l.TableOffset)
-	}
-	insts := shader.DecodeGFX10(prog.Code)
-	limit := len(insts)
-	if limit > 80 {
-		limit = 80
-	}
-	fmt.Fprintf(&sb, "First %d/%d RDNA2 insts:\n", limit, len(insts))
-	for i := 0; i < limit; i++ {
-		ins := insts[i]
-		fmt.Fprintf(&sb, "  [%03d] %-8s w0=%08X w1=%08X lit=%08X sz=%d\n",
-			i, ins.Encoding, ins.Word0, ins.Word1, ins.Literal, ins.Size)
-	}
-	_ = os.WriteFile(path, []byte(sb.String()), 0o644)
-}
-
 func (st *d3d12xState) rootParamOffLocked(rootSig uintptr, rootIdx uint32) uint32 {
-	// Emplacements fixes de 2 dwords par RootSlot (slot 0..7 -> UserData[0..15]),
-	// lus directement par EmitDXIL via prog.Layout (RootSlot -> FirstUserDword -> SGPR matériel exact).
-	return rootIdx * 2
+	if rootSig != 0 {
+		if offs, ok := st.rootSigOffsets[rootSig]; ok && int(rootIdx) < len(offs) {
+			return offs[rootIdx]
+		}
+	}
+	return rootIdx
 }
 
 // parseRTS0UserDataOffsets extrait l'offset dword UserData de chaque paramètre racine depuis un blob DXBC RTS0.

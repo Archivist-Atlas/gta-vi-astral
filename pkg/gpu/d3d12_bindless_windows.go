@@ -28,14 +28,15 @@ type bindlessTableReq struct {
 }
 
 var (
-	bindlessTouchMu      sync.Mutex
-	bindlessTableMap     = make(map[uintptr]uint32, 4096)
-	bindlessNextDynSlot  uint32 = 4096 // Slots 0..4095 = miroir direct du heap principal ; 4096..949999 = tables multi-heaps
+	bindlessTouchMu       sync.Mutex
+	bindlessTableMap      = make(map[uintptr]uint32, 4096)
+	bindlessPendingSet    = make(map[uint32]struct{}, 4096)
+	bindlessNextDynSlot   uint32 = 4096 // Slots 0..4095 = miroir direct du heap principal ; 4096..949999 = tables multi-heaps
 	bindlessPendingTables []bindlessTableReq
 )
 
 // AllocHostBindlessTable alloue un slot hôte stable (dans 4096..949 999) pour n'importe quelle table
-// de descripteurs invitée (quel que soit son heap d'origine) et planifie son miroir immédiat.
+// de descripteurs invitée (quel que soit son heap d'origine) et planifie son miroir immédiat (dédupliqué).
 // Retourne l'offset en octets (hostSlot << 5) à injecter dans UserData[udOff].
 func AllocHostBindlessTable(baseDesc uintptr, count uint32) uint32 {
 	if baseDesc < 0x10000 || count == 0 {
@@ -50,13 +51,15 @@ func AllocHostBindlessTable(baseDesc uintptr, count uint32) uint32 {
 		if bindlessNextDynSlot+count >= BindlessMaxSlots {
 			// Recyclage propre du ring dynamique si saturé
 			clear(bindlessTableMap)
+			clear(bindlessPendingSet)
 			bindlessNextDynSlot = 4096
 		}
 		slot = bindlessNextDynSlot
 		bindlessNextDynSlot += count
 		bindlessTableMap[baseDesc] = slot
 	}
-	if len(bindlessPendingTables) < 8192 {
+	if _, queued := bindlessPendingSet[slot]; !queued && len(bindlessPendingTables) < 16384 {
+		bindlessPendingSet[slot] = struct{}{}
 		bindlessPendingTables = append(bindlessPendingTables, bindlessTableReq{
 			baseDesc: baseDesc,
 			hostSlot: slot,
@@ -169,8 +172,13 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 	}
 
 	tStart := time.Now()
-	var mirroredBuf, mirroredTex, mirroredUAV, dirtyCount uint32
-	const maxUpdatesPerFrame = 2048
+	var mirroredBuf, mirroredTex, mirroredUAV, dirtyCount, texUploadedCount uint32
+	const maxUpdatesPerFrame = 65536
+	type bufSpanKey struct {
+		va  uint64
+		len uint32
+	}
+	frameBufCache := make(map[bufSpanKey]uint64, 512)
 
 	writeRawBufferSRV := func(slot uint32, guestVA uint64, byteLen uint32) bool {
 		if guestVA < 0x10000 || guestVA >= 0x800000000000 || byteLen == 0 {
@@ -183,16 +191,21 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 			byteLen = 4 << 20
 		}
 		byteLen = (byteLen + 15) &^ 15
-		off := (h.bindlessUploadOff + 15) &^ 15
-		if off+uint64(byteLen) > bindlessBufCap {
-			return false
+		key := bufSpanKey{va: guestVA, len: byteLen}
+		off, cached := frameBufCache[key]
+		if !cached {
+			off = (h.bindlessUploadOff + 15) &^ 15
+			if off+uint64(byteLen) > bindlessBufCap {
+				return false
+			}
+			if !checkReadableCached(guestVA, byteLen) {
+				return false
+			}
+			src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&guestVA))), byteLen)
+			copy(bufSlice[off:off+uint64(byteLen)], src)
+			h.bindlessUploadOff = off + uint64(byteLen)
+			frameBufCache[key] = off
 		}
-		if !checkReadableCached(guestVA, byteLen) {
-			return false
-		}
-		src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&guestVA))), byteLen)
-		copy(bufSlice[off:off+uint64(byteLen)], src)
-		h.bindlessUploadOff = off + uint64(byteLen)
 
 		srv := d3d12BufferSRVDesc{
 			Format:                  39,     // DXGI_FORMAT_R32_TYPELESS (requis pour FLAG_RAW)
@@ -249,6 +262,7 @@ type d3d12Tex2DUAVDesc struct {
 		if !ok || rt == nil || rt.res == 0 {
 			return false
 		}
+		rt.isUAV = true
 		uav := d3d12Tex2DUAVDesc{
 			Format:        28, // DXGI_FORMAT_R8G8B8A8_UNORM
 			ViewDimension: 4,  // D3D12_UAV_DIMENSION_TEXTURE2D
@@ -282,6 +296,7 @@ type d3d12Tex2DUAVDesc struct {
 	bindlessTouchMu.Lock()
 	pendingTables := bindlessPendingTables
 	bindlessPendingTables = nil
+	clear(bindlessPendingSet)
 	bindlessTouchMu.Unlock()
 
 	mirrorDescAt := func(slot uint32, p uintptr) {
@@ -316,8 +331,6 @@ type d3d12Tex2DUAVDesc struct {
 				h.BindlessHashes[slot] = hash
 				mirroredBuf++
 				dirtyCount++
-			} else {
-				h.BindlessHashes[slot] = hash
 			}
 
 		case 0x53525632: // "SRV2" (Buffer ou Texture2D)
@@ -329,15 +342,15 @@ type d3d12Tex2DUAVDesc struct {
 					sz = 4096
 				}
 				if writeRawBufferSRV(slot, va, sz) {
+					h.BindlessHashes[slot] = hash
 					mirroredBuf++
 					dirtyCount++
 				}
-				h.BindlessHashes[slot] = hash
 			} else if dim == 2 || dim == 3 || dim == 4 { // Texture1D/2D SRV
-				if !writeTex2DSRV(slot, va) && dim == 3 && mirroredTex < 16 && va >= 0x10000 {
+				if !writeTex2DSRV(slot, va) && dim == 3 && texUploadedCount < 4 && time.Since(tStart) < 4*time.Millisecond && va >= 0x10000 && h.CmdAlloc != 0 && h.CmdList != 0 {
 					// Upload à la volée des textures 2D du monde 3D (matériaux BC1..BC7 / RGBA8 / R8) depuis la RAM invitée
 					tw, th, tfmt, tswz := w[4], w[5], w[1], w[7]&0xFFFF
-					if tw >= 4 && tw <= 2048 && th >= 4 && th <= 2048 && tfmt != 0 {
+					if tw >= 4 && tw <= 4096 && th >= 4 && th <= 4096 && tfmt != 0 {
 						var byteSz uint64
 						switch tfmt {
 						case 70, 71, 72, 79, 80, 81: // BC1 / BC4 (8 octets / bloc 4x4)
@@ -353,7 +366,11 @@ type d3d12Tex2DUAVDesc struct {
 						case 10, 11, 12, 13, 14: // RGBA16F
 							byteSz = uint64(tw) * uint64(th) * 8
 						}
-						if byteSz > 0 && byteSz <= (4<<20) && checkReadableCached(va, uint32(byteSz)) {
+						if byteSz > 0 && byteSz <= (36<<20) && checkReadableCached(va, uint32(byteSz)) {
+							if texUploadedCount == 0 {
+								_ = comCall(h.CmdAlloc, 8)
+								_ = comCall(h.CmdList, 10, h.CmdAlloc, 0)
+							}
 							pix := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&va))), byteSz)
 							_ = h.ensureHostTexture(&HostTextureUpload{
 								GuestVA:   va,
@@ -364,6 +381,7 @@ type d3d12Tex2DUAVDesc struct {
 								Swizzle:   tswz,
 								Pixels:    pix,
 							})
+							texUploadedCount++
 						}
 					}
 				}
@@ -428,8 +446,18 @@ type d3d12Tex2DUAVDesc struct {
 	}
 
 	var tblLogCount int
-	for _, tr := range pendingTables {
-		if dirtyCount >= maxUpdatesPerFrame || time.Since(tStart) > 4*time.Millisecond {
+	processedTables := 0
+	for i, tr := range pendingTables {
+		if dirtyCount >= maxUpdatesPerFrame || time.Since(tStart) > 40*time.Millisecond {
+			// Ré-empiler les tables non traitées pour la trame suivante (zéro perte de table 3D !)
+			bindlessTouchMu.Lock()
+			for _, rem := range pendingTables[i:] {
+				if _, queued := bindlessPendingSet[rem.hostSlot]; !queued && len(bindlessPendingTables) < 16384 {
+					bindlessPendingSet[rem.hostSlot] = struct{}{}
+					bindlessPendingTables = append(bindlessPendingTables, rem)
+				}
+			}
+			bindlessTouchMu.Unlock()
 			break
 		}
 		for s := uint32(0); s < tr.count && dirtyCount < maxUpdatesPerFrame; s++ {
@@ -447,10 +475,11 @@ type d3d12Tex2DUAVDesc struct {
 			}
 			mirrorDescAt(tr.hostSlot+s, tr.baseDesc+uintptr(s)*32)
 		}
+		processedTables++
 	}
 	if tblLogCount > 0 {
 		h.tableSampleLogged = true
-		slog.Info("ASTRAL_BINDLESS_STATS", "pendingTables", len(pendingTables), "buf", mirroredBuf, "tex", mirroredTex, "uav", mirroredUAV, "uploadMiB", h.bindlessUploadOff>>20)
+		slog.Info("ASTRAL_BINDLESS_STATS", "pendingTables", len(pendingTables), "processed", processedTables, "buf", mirroredBuf, "tex", mirroredTex, "uav", mirroredUAV, "uploadMiB", h.bindlessUploadOff>>20)
 	}
 
 	// 2. Balayage rapide des 4 096 premiers slots du heap principal
@@ -463,6 +492,13 @@ type d3d12Tex2DUAVDesc struct {
 			break
 		}
 		mirrorDescAt(slot, guestHeapBase+uintptr(slot)*32)
+	}
+
+	if texUploadedCount > 0 {
+		_ = comCall(h.CmdList, 9) // Close
+		lists := [1]uintptr{h.CmdList}
+		_ = comCall(h.Queue, 10, 1, uintptr(unsafe.Pointer(&lists[0]))) // ExecuteCommandLists
+		h.waitGPU()
 	}
 
 	if dirtyCount > 0 && !h.bindlessLogged {

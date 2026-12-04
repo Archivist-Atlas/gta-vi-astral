@@ -165,6 +165,12 @@ func (s *Shader) StoreOutputF32(b int, sigID uint32, row V, col uint8, val V) {
 		s.M.I32(sigID), row, s.M.I8(col), val)
 }
 
+// StoreOutputI32 écrit une composante int32/uint32 d'une sortie de signature (dx.op.storeOutput.i32, op=5).
+func (s *Shader) StoreOutputI32(b int, sigID uint32, row V, col uint8, val V) {
+	s.Op(b, "storeOutput.i32", AttrNoUnwind, s.T.Void, 5,
+		s.M.I32(sigID), row, s.M.I8(col), val)
+}
+
 // CreateHandleFromHeap crée un handle bindless SM 6.6 depuis ResourceDescriptorHeap ou SamplerDescriptorHeap (op=218)
 // et l'annote immédiatement via dx.op.annotateHandle (op=216).
 func (s *Shader) CreateHandleFromHeap(b int, index V, isSampler, nonUniform bool, propsWord0, propsWord1 uint32) V {
@@ -405,6 +411,17 @@ func (s *Shader) EmitIndices(b int, primIdx, v0, v1, v2 V) {
 func (s *Shader) StoreVertexOutput(b int, sigID uint32, row V, col uint8, val, vtxIdx V) {
 	s.Op(b, "storeVertexOutput.f32", AttrNoUnwind, s.T.Void, 171,
 		s.M.I32(sigID), row, s.M.I8(col), val, vtxIdx)
+}
+
+// StoreVertexOutputI32 écrit une composante int32/uint32 d'un sommet dans un Mesh Shader (op=171).
+func (s *Shader) StoreVertexOutputI32(b int, sigID uint32, row V, col uint8, val, vtxIdx V) {
+	s.Op(b, "storeVertexOutput.i32", AttrNoUnwind, s.T.Void, 171,
+		s.M.I32(sigID), row, s.M.I8(col), val, vtxIdx)
+}
+
+// LegacyF16ToF32 convertit un demi-flottant IEEE-754 16-bit (dans les 16 bits bas d'un i32) en float32 (op=131).
+func (s *Shader) LegacyF16ToF32(b int, val V) V {
+	return s.Op(b, "legacyF16ToF32", AttrReadNone, s.T.F32, 131, val)
 }
 
 // DeclareLDS alloue un tableau de `dwords` uint32 en mémoire partagée de groupe (addrspace 3).

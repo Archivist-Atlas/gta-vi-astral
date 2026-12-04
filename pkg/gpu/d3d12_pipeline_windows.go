@@ -98,8 +98,9 @@ type hostRTEntry struct {
 	srvGPU    uintptr
 	width     uint32
 	height    uint32
-	state     uint32 // 0x4 = RENDER_TARGET, 0x80 = PIXEL_SHADER_RESOURCE
+	state     uint32 // 0x4 = RENDER_TARGET, 0x8 = UNORDERED_ACCESS, 0xC0 = ALL_SHADER_RESOURCE
 	initClear bool
+	isUAV     bool
 }
 
 type d3d12IndexBufferView struct {
@@ -452,6 +453,16 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 	if len(psBC) > 0 {
 		psDesc = d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}
 	}
+	isDualSrc := blend != nil && ((blend.SrcBlend >= 16 && blend.SrcBlend <= 19) ||
+		(blend.DestBlend >= 16 && blend.DestBlend <= 19) ||
+		(blend.SrcBlendAlpha >= 16 && blend.SrcBlendAlpha <= 19) ||
+		(blend.DestBlendAlpha >= 16 && blend.DestBlendAlpha <= 19))
+	numRTVs := uint32(4)
+	rtvFmts := [8]uint32{28, 28, 28, 28}
+	if isDualSrc {
+		numRTVs = 1
+		rtvFmts = [8]uint32{28}
+	}
 	psoDesc := d3d12GraphicsPSODesc{
 		RootSignature: h.ReplayRootSig,
 		VS:            d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&vsBC[0])), Len: uintptr(len(vsBC))},
@@ -469,12 +480,19 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 			DepthFunc:      8, // ALWAYS
 		},
 		PrimitiveTopologyType: 3, // TRIANGLE
-		NumRenderTargets:      1,
+		NumRenderTargets:      numRTVs,
+		RTVFormats:            rtvFmts,
 		SampleDesc:            d3d12SampleDesc{Count: 1, Quality: 0},
+	}
+	for rtIdx := uint32(1); rtIdx < numRTVs; rtIdx++ {
+		psoDesc.BlendState.RenderTarget[rtIdx] = d3d12RenderTargetBlendDesc{
+			SrcBlend: 2, DestBlend: 1, BlendOp: 1, SrcBlendAlpha: 2, DestBlendAlpha: 1, BlendOpAlpha: 1, RenderTargetWriteMask: 0x0F,
+		}
 	}
 	if len(psBC) == 0 {
 		// Passe profondeur / shadow-map sans Pixel Shader (VS seul)
 		psoDesc.NumRenderTargets = 0
+		psoDesc.RTVFormats = [8]uint32{}
 		psoDesc.DSVFormat = 40 // DXGI_FORMAT_D32_FLOAT
 		psoDesc.DepthStencilState.DepthEnable = 1
 		psoDesc.DepthStencilState.DepthWriteMask = 1
@@ -748,8 +766,13 @@ func CreateHostMeshPSOFromDXIL(msBC, psBC []byte, blend *HostBlendState) (uintpt
 	var dsvSub subDSVFmt
 	var dsSub d3d12DepthStencilDesc
 	if len(psBC) > 0 {
+		for rtIdx := 1; rtIdx < 4; rtIdx++ {
+			bDesc.RenderTarget[rtIdx] = d3d12RenderTargetBlendDesc{
+				SrcBlend: 2, DestBlend: 1, BlendOp: 1, SrcBlendAlpha: 2, DestBlendAlpha: 1, BlendOpAlpha: 1, RenderTargetWriteMask: 0x0F,
+			}
+		}
 		psSub = d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}
-		rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{28}, Num: 1}
+		rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{28, 28, 28, 28}, Num: 4}
 		dsvSub = subDSVFmt{Typ: 16, Fmt: 0}
 		dsSub = d3d12DepthStencilDesc{DepthEnable: 0, DepthWriteMask: 0, DepthFunc: 8}
 	} else {
@@ -1000,7 +1023,7 @@ float4 PSMain(VSOut i) : SV_Target {
 	// Buffers dynamiques persistants UPLOAD pour VB (32 MiB), IB (16 MiB), CB (16 MiB = 1024x16 KiB) et Staging Texture (32 MiB)
 	h.UploadVB, h.UploadVBPtr, h.UploadVBGPU = h.createUploadBuffer(32 << 20)
 	h.UploadIB, h.UploadIBPtr, h.UploadIBGPU = h.createUploadBuffer(16 << 20)
-	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(64 << 20)
+	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(128 << 20)
 	h.UploadTex, h.UploadTexPtr, _ = h.createUploadBuffer(32 << 20)
 	h.initComputePipeline()
 	slog.Info("Host D3D12 Replay PSO matériel compilé (VS+PS+CS DXBC, RootCBV b0 + SRV t0x64 + UAV u0 + VB/IB)",

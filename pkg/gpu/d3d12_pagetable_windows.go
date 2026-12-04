@@ -174,13 +174,43 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 				limit = int(PageTableMaxViews) - 2048
 			}
 			if len(h.PageBufs) >= limit {
-				break
+				if !r.priority {
+					break
+				}
+				// Éviction d'une ancienne page non prioritaire (écran de chargement) pour garantir que les
+				// buffers actifs de la scène 3D (RootSRV, Meshlets, CBV) soient TOUJOURS mappés !
+				var victim *pageBufEntry
+				for _, cand := range h.PageBufs {
+					if !cand.priority {
+						victim = cand
+						break
+					}
+				}
+				if victim == nil {
+					break
+				}
+				if victim.mapped {
+					h.mapSinglePageLocked(victim.pageKey, 0)
+				}
+				delete(h.PageBufs, victim.pageKey)
+				ne := &pageBufEntry{
+					pageKey:  p,
+					guestVA:  p << 16,
+					poolOff:  victim.poolOff,
+					srvSlot:  victim.srvSlot,
+					priority: true,
+				}
+				h.PageBufs[p] = ne
+				h.PageUnmapped = append(h.PageUnmapped, ne)
+				continue
 			}
-			h.PageBufs[p] = &pageBufEntry{
+			ne := &pageBufEntry{
 				pageKey:  p,
 				guestVA:  p << 16,
 				priority: r.priority,
 			}
+			h.PageBufs[p] = ne
+			h.PageUnmapped = append(h.PageUnmapped, ne)
 		}
 	}
 
@@ -188,74 +218,102 @@ func (h *HostD3D12) syncPageTableLocked(isReadable func(uintptr, uint64) bool) {
 	tStart := time.Now()
 	var copiedBytes uint64
 	var newMapped, refreshed uint32
-	const maxBytesPerFrame uint64 = 8 << 20
+	const maxBytesPerFrame uint64 = 16 << 20
 
+	// 2. Mappe EN PRIORITÉ toutes les nouvelles pages non mappées (h.PageUnmapped) avant de rafraîchir les anciennes,
+	// afin que les buffers RootSRV/Meshlet de la scène 3D soient visibles dès la trame 1 !
+	mapOneEntry := func(e *pageBufEntry) bool {
+		if e.mapped {
+			return true
+		}
+		if e.srvSlot == 0 && h.PageNextView >= PageTableMaxViews {
+			return false
+		}
+		copyLen := pageTablePageSize
+		if !isReadable(uintptr(e.guestVA), pageTablePageSize) {
+			validLen := uint64(0)
+			for off := uint64(0); off < pageTablePageSize; off += 4096 {
+				if isReadable(uintptr(e.guestVA+off), 4096) {
+					validLen = off + 4096
+				} else if validLen > 0 {
+					break
+				}
+			}
+			if validLen == 0 {
+				return false
+			}
+			copyLen = validLen
+		}
+		off := e.poolOff
+		srvSlot := e.srvSlot
+		if srvSlot == 0 {
+			off = uint64(h.PageNextView) * pageTablePageSize
+			srvSlot = PageTableFirstSRVSlot + h.PageNextView
+			h.PageNextView++
+			h.PagePoolOff = uint64(h.PageNextView) * pageTablePageSize
+		}
+		dst := poolSlice[off : off+pageTablePageSize]
+		if copyLen < pageTablePageSize {
+			clear(dst[copyLen:])
+		}
+		src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&e.guestVA))), copyLen)
+		copy(dst[:copyLen], src)
+
+		e.poolOff = off
+		e.srvSlot = srvSlot
+		srv := d3d12BufferSRVDesc{
+			Format:                  39,     // DXGI_FORMAT_R32_TYPELESS
+			ViewDimension:           1,      // BUFFER
+			Shader4ComponentMapping: 0x1688, // DEFAULT
+			FirstElement:            off / 4,
+			NumElements:             uint32(pageTablePageSize / 4),
+			Flags:                   1, // RAW
+		}
+		cpuH := h.SRVCPUStart + uintptr(e.srvSlot)*h.SRVStride
+		_ = comCall(h.Device, 18, h.PagePoolBuf, uintptr(unsafe.Pointer(&srv)), cpuH)
+		h.mapSinglePageLocked(e.pageKey, e.srvSlot)
+		e.mapped = true
+		e.lastHash = fastBufSampleHash(dst)
+		copiedBytes += copyLen
+		newMapped++
+		return true
+	}
+
+	if len(h.PageUnmapped) > 0 {
+		rem := h.PageUnmapped[:0]
+		for i, e := range h.PageUnmapped {
+			if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 8*time.Millisecond {
+				rem = append(rem, h.PageUnmapped[i:]...)
+				break
+			}
+			if cur, ok := h.PageBufs[e.pageKey]; !ok || cur != e || e.mapped {
+				continue
+			}
+			if !mapOneEntry(e) {
+				rem = append(rem, e)
+			}
+		}
+		h.PageUnmapped = rem
+	}
+
+	// 3. Rafraîchit les pages prioritaires déjà mappées (constantes caméra, instances, CBV ring buffer)
 	for _, e := range h.PageBufs {
-		if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 4*time.Millisecond {
+		if copiedBytes >= maxBytesPerFrame || time.Since(tStart) > 10*time.Millisecond {
 			break
 		}
 		if !e.mapped {
-			if h.PageNextView >= PageTableMaxViews {
-				continue
-			}
-			// Vérifie la lisibilité de la page 64 KiB (ou au moins les 4 KiB de tête si la fin n'est pas commit)
-			copyLen := pageTablePageSize
-			if !isReadable(uintptr(e.guestVA), pageTablePageSize) {
-				// Copie par tranches de 4 KiB pour les pages partiellement commitées
-				validLen := uint64(0)
-				for off := uint64(0); off < pageTablePageSize; off += 4096 {
-					if isReadable(uintptr(e.guestVA+off), 4096) {
-						validLen = off + 4096
-					} else if validLen > 0 {
-						break
-					}
-				}
-				if validLen == 0 {
-					continue
-				}
-				copyLen = validLen
-			}
-			off := uint64(h.PageNextView) * pageTablePageSize
-			dst := poolSlice[off : off+pageTablePageSize]
-			if copyLen < pageTablePageSize {
-				clear(dst[copyLen:])
-			}
-			src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&e.guestVA))), copyLen)
-			copy(dst[:copyLen], src)
-
-			e.poolOff = off
-			e.srvSlot = PageTableFirstSRVSlot + h.PageNextView
-			h.PageNextView++
-			h.PagePoolOff = uint64(h.PageNextView) * pageTablePageSize
-
-			srv := d3d12BufferSRVDesc{
-				Format:                  39,     // DXGI_FORMAT_R32_TYPELESS
-				ViewDimension:           1,      // BUFFER
-				Shader4ComponentMapping: 0x1688, // DEFAULT
-				FirstElement:            off / 4,
-				NumElements:             uint32(pageTablePageSize / 4),
-				Flags:                   1, // RAW
-			}
-			cpuH := h.SRVCPUStart + uintptr(e.srvSlot)*h.SRVStride
-			_ = comCall(h.Device, 18, h.PagePoolBuf, uintptr(unsafe.Pointer(&srv)), cpuH)
-			h.mapSinglePageLocked(e.pageKey, e.srvSlot)
-			e.mapped = true
-			e.lastHash = fastBufSampleHash(dst)
-			copiedBytes += copyLen
-			newMapped++
-		} else {
-			// Rafraîchit toute page 64 KiB modifiée par le CPU (constantes caméra, instances, CBV ring buffer)
-			if !isReadable(uintptr(e.guestVA), pageTablePageSize) {
-				continue
-			}
-			src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&e.guestVA))), pageTablePageSize)
-			hv := fastBufSampleHash(src)
-			if hv != e.lastHash {
-				copy(poolSlice[e.poolOff:e.poolOff+pageTablePageSize], src)
-				e.lastHash = hv
-				copiedBytes += pageTablePageSize
-				refreshed++
-			}
+			continue
+		}
+		if !isReadable(uintptr(e.guestVA), pageTablePageSize) {
+			continue
+		}
+		src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&e.guestVA))), pageTablePageSize)
+		hv := fastBufSampleHash(src)
+		if hv != e.lastHash {
+			copy(poolSlice[e.poolOff:e.poolOff+pageTablePageSize], src)
+			e.lastHash = hv
+			copiedBytes += pageTablePageSize
+			refreshed++
 		}
 	}
 
