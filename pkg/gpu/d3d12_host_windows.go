@@ -167,6 +167,7 @@ type HostD3D12 struct {
 	bindlessUploadOff  uint64
 	bindlessValidBase  uintptr
 	bindlessValidBytes uint64
+	bindlessScanCursor uint32
 	BindlessHashes     []uint64
 	BindlessBufCache   map[bindlessBufKey]bindlessBufVal
 	bindlessLogged     bool

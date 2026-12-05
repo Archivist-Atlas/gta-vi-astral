@@ -2226,7 +2226,7 @@ func newD3D12XDevice() uintptr {
 			if udOff < 16 {
 				tblCount := uint32(16)
 				if rootIdx == 0 {
-					tblCount = 128 // Table 0 globale (offsets jusqu'à +0xB20 = slot 89)
+					tblCount = 256 // Table 0 globale (offsets jusqu'à +0x1460 = slot 163+)
 				}
 				ls.gfxUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, tblCount)
 			}
@@ -2608,7 +2608,7 @@ func newD3D12XDevice() uintptr {
 			if udOff < 16 {
 				tblCount := uint32(16)
 				if rootIdx == 0 {
-					tblCount = 128
+					tblCount = 256
 				}
 				ls.csUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, tblCount)
 			}

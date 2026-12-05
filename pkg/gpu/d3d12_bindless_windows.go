@@ -563,8 +563,42 @@ type d3d12Tex2DUAVDesc struct {
 		}
 		processedTables++
 	}
-	// Upload différé des nouvelles textures 2D (max 4/trame) sur CommandList ouverte, après le miroir rapide des tables
-	if len(deferredTex) > 0 && time.Since(tStart) < 25*time.Millisecond {
+	// 2. Balayage du heap bindless principal (slots 0..4095 + fenêtre glissante 32 768 slots sur tout le heap)
+	// AVANT l'upload deferredTex afin que toutes les textures matériaux ResourceDescriptorHeap[idx] soient uploadées !
+	lowLimit := numDescs
+	if lowLimit > 4096 {
+		lowLimit = 4096
+	}
+	for slot := uint32(0); slot < lowLimit && dirtyCount < maxUpdatesPerFrame; slot++ {
+		if slot&255 == 0 && slot > 0 && time.Since(tStart) > 20*time.Millisecond {
+			break
+		}
+		mirrorDescAt(slot, guestHeapBase+uintptr(slot)*32)
+	}
+	if numDescs > 4096 && time.Since(tStart) < 25*time.Millisecond {
+		if h.bindlessScanCursor < 4096 || h.bindlessScanCursor >= numDescs {
+			h.bindlessScanCursor = 4096
+		}
+		const windowSize uint32 = 32768
+		endSlot := h.bindlessScanCursor + windowSize
+		if endSlot > numDescs {
+			endSlot = numDescs
+		}
+		for slot := h.bindlessScanCursor; slot < endSlot && dirtyCount < maxUpdatesPerFrame; slot++ {
+			if slot&511 == 0 && time.Since(tStart) > 25*time.Millisecond {
+				endSlot = slot
+				break
+			}
+			mirrorDescAt(slot, guestHeapBase+uintptr(slot)*32)
+		}
+		h.bindlessScanCursor = endSlot
+		if h.bindlessScanCursor >= numDescs {
+			h.bindlessScanCursor = 4096
+		}
+	}
+
+	// Upload différé des nouvelles textures 2D (max 32/trame) sur CommandList ouverte, après le miroir rapide des tables + heap principal
+	if len(deferredTex) > 0 && time.Since(tStart) < 35*time.Millisecond {
 		_ = comCall(h.CmdAlloc, 8)
 		_ = comCall(h.CmdList, 10, h.CmdAlloc, 0)
 		for _, dt := range deferredTex {
@@ -595,18 +629,6 @@ type d3d12Tex2DUAVDesc struct {
 	if tblLogCount > 0 {
 		h.tableSampleLogged = true
 		slog.Info("ASTRAL_BINDLESS_STATS", "pendingTables", len(pendingTables), "processed", processedTables, "buf", mirroredBuf, "tex", mirroredTex, "uav", mirroredUAV, "uploadMiB", h.bindlessUploadOff>>20)
-	}
-
-	// 2. Balayage rapide des 4 096 premiers slots du heap principal
-	lowLimit := numDescs
-	if lowLimit > 4096 {
-		lowLimit = 4096
-	}
-	for slot := uint32(0); slot < lowLimit && dirtyCount < maxUpdatesPerFrame; slot++ {
-		if slot&255 == 0 && slot > 0 && time.Since(tStart) > 4*time.Millisecond {
-			break
-		}
-		mirrorDescAt(slot, guestHeapBase+uintptr(slot)*32)
 	}
 
 	if texUploadedCount > 0 {

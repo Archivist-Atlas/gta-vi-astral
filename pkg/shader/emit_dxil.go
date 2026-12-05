@@ -395,10 +395,23 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	loadLayoutUserData := func() bool {
 		loadedAny := false
 		for _, rp := range prog.Layout {
-			if rp.UserSGPRs == 0 || rp.RootSlot >= 8 {
+			if rp.UserSGPRs == 0 {
 				continue
 			}
 			dstSGPR := uint32(prog.Stage.UserSGPR(rp.FirstUserDword))
+			if rp.RootType == 5 || rp.RootType == 6 {
+				// SM 6.6 ResourceDescriptorHeap (type=5) / SamplerDescriptorHeap (type=6) :
+				// sur notre SRVHeap hôte, le heap bindless principal commence au slot 0 (offset octet 0) !
+				// Ne SURTOUT PAS charger UserData[0] (offset de la Table 0, ex. 0x00F70000) ici !
+				if dstSGPR < 106 {
+					sReg[dstSGPR] = zeroI32
+					loadedAny = true
+				}
+				continue
+			}
+			if rp.RootSlot >= 8 {
+				continue
+			}
 			for d := uint32(0); d < rp.UserSGPRs && d < 2 && dstSGPR+d < 106; d++ {
 				sReg[dstSGPR+d] = readCB(userDataCBOffset + (uint32(rp.RootSlot)*2+d)*4)
 				loadedAny = true
@@ -589,6 +602,15 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	var sDescValid [106]bool
 	var sDescBase [106]uint32
 	var sDescOff [106]uint32
+	var sDescSoff [106]uint32
+	calcBindlessSlot := func(regIdx uint32) dxil.V {
+		heapOff := m.Bin(b, dxil.BinAdd, sReg[sDescBase[regIdx]], m.I32(sDescOff[regIdx]))
+		if sDescSoff[regIdx] < 106 {
+			heapOff = m.Bin(b, dxil.BinAdd, heapOff, sReg[sDescSoff[regIdx]])
+		}
+		rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
+		return m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
+	}
 	// Lecture source RDNA2/GFX10 -> SSA i32
 	readSrcI32 := func(src, lit uint32) dxil.V {
 		switch {
@@ -1267,11 +1289,16 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				ok = emitVOP2(op, vdst, aI, vReg[vsrc1], asF32(aI), asF32(vReg[vsrc1]), false)
 			} else {
 				switch op {
-				case 0x2C, 0x2E: // v_fmamk_f32 / v_madmk_f32
+				case 0x23, 0x2C: // v_madmk_f32 / v_fmamk_f32 (GFX10)
 					writeV(vdst, asI32(sh.FMA(b, readSrcF32(src0, ins.Literal), asF32(m.I32(ins.Literal)), asF32(vReg[vsrc1]))))
 					ok = true
-				case 0x2D, 0x2F: // v_fmaak_f32 / v_madak_f32
+				case 0x24, 0x2D: // v_madak_f32 / v_fmaak_f32 (GFX10)
 					writeV(vdst, asI32(sh.FMA(b, readSrcF32(src0, ins.Literal), asF32(vReg[vsrc1]), asF32(m.I32(ins.Literal)))))
+					ok = true
+				case 0x2F: // v_cvt_pkrtz_f16_f32 (GFX10 — pack 2x f32 -> 2x f16 pour EXP compr=1 de TOUS les Pixel Shaders!)
+					lo := f32ToF16(readSrcF32(src0, ins.Literal))
+					hi := m.Bin(b, dxil.BinShl, f32ToF16(asF32(vReg[vsrc1])), m.I32(16))
+					writeV(vdst, m.Bin(b, dxil.BinOr, lo, hi))
 					ok = true
 				default:
 					ok = emitVOP2(op, vdst, readSrcI32(src0, ins.Literal), vReg[vsrc1], readSrcF32(src0, ins.Literal), asF32(vReg[vsrc1]), false)
@@ -1686,9 +1713,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				if isBufferLoad && sbase < 106 && sDescValid[sbase] {
 					// s_buffer_load_dword* sur un descripteur V# chargé depuis le heap bindless :
 					// calcule l'index 1:1 dans ResourceDescriptorHeap[] à partir de sReg[sDescBase[sbase]] (SSA-safe).
-					heapOff := m.Bin(b, dxil.BinAdd, sReg[sDescBase[sbase]], m.I32(sDescOff[sbase]))
-					rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
-					slotIdx := m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
+					slotIdx := calcBindlessSlot(sbase)
 					byteOff := m.I32(off)
 					if soff < 106 {
 						byteOff = m.Bin(b, dxil.BinAdd, byteOff, sReg[soff])
@@ -1753,11 +1778,12 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 						sDescValid[sdata+k] = false
 					}
 				}
-				// Enregistre aussi la provenance descripteur (sbase, off) pour s_load_dwordx4 (V#) / x8 (T#).
+				// Enregistre aussi la provenance descripteur (sbase, off, soff) pour s_load_dwordx4 (V#) / x8 (T#).
 				if !isBufferLoad && (count == 4 || count == 8) && sbase < 106 && sdata < 106 {
 					sDescValid[sdata] = true
 					sDescBase[sdata] = sbase
 					sDescOff[sdata] = off
+					sDescSoff[sdata] = soff
 				}
 				ok = true
 			}
@@ -1787,9 +1813,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			heapIdx := m.I32(srsrc)
 			nonUni := false
 			if baseS := srsrc * 4; baseS < 106 && sDescValid[baseS] {
-				heapOff := m.Bin(b, dxil.BinAdd, sReg[sDescBase[baseS]], m.I32(sDescOff[baseS]))
-				rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
-				heapIdx = m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
+				heapIdx = calcBindlessSlot(baseS)
 				nonUni = true
 			}
 			isStore := ins.Encoding == EncMUBUF && (op >= 0x18 && op <= 0x1F)
@@ -2023,9 +2047,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				uavIdx := m.I32(srsrc)
 				nonUni := false
 				if baseS := srsrc * 4; baseS < 106 && sDescValid[baseS] {
-					heapOff := m.Bin(b, dxil.BinAdd, sReg[sDescBase[baseS]], m.I32(sDescOff[baseS]))
-					rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
-					uavIdx = m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
+					uavIdx = calcBindlessSlot(baseS)
 					nonUni = true
 				}
 				uavH := sh.CreateHandleFromHeap(b, uavIdx, false, nonUni, 2|0x1000, 9)
@@ -2043,9 +2065,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					texIdx := m.I32(srsrc)
 					nonUni := false
 					if baseS < 106 && sDescValid[baseS] {
-						heapOff := m.Bin(b, dxil.BinAdd, sReg[sDescBase[baseS]], m.I32(sDescOff[baseS]))
-						rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
-						texIdx = m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
+						texIdx = calcBindlessSlot(baseS)
 						nonUni = true
 					}
 					if !hasBindlessSmp {
@@ -2109,9 +2129,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				}
 				ok = true
 			} else if saddr < 106 && sDescValid[saddr] {
-				heapOff := m.Bin(b, dxil.BinAdd, sReg[sDescBase[saddr]], m.I32(sDescOff[saddr]))
-				rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
-				heapIdx := m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
+				heapIdx := calcBindlessSlot(saddr)
 				if isStore {
 					h := sh.CreateHandleFromHeap(b, heapIdx, false, true, 11|0x1000, 0)
 					sh.RawBufferStoreI32(b, h, offVal, vReg[vdata], vReg[(vdata+1)&0xFF], vReg[(vdata+2)&0xFF], vReg[(vdata+3)&0xFF], uint8((1<<n)-1))
