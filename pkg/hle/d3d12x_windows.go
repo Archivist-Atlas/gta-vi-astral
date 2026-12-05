@@ -1211,6 +1211,7 @@ func newD3D12XDevice() uintptr {
 			return hresultOK
 		})
 	}
+	var hdrDumpOnce, tonemapDumpOnce atomic.Bool
 	recordDrawPass := func(cmdList uintptr, indexed bool, count, instCount, startLoc uint32, baseVtx int32, startInst uint32) {
 		t0 := time.Now()
 		defer func() { st.profDrawNs.Add(time.Since(t0).Nanoseconds()) }()
@@ -1276,6 +1277,24 @@ func newD3D12XDevice() uintptr {
 				VBStride:       ls.vbStride,
 				IBFormat:       ls.ibFormat,
 				UserData:       ls.gfxUserData,
+			}
+			if os.Getenv("ASTRAL_3D_SCREENSHOT") == "1" && count == 3 && ls.gfxGuestPSO != nil && ls.gfxGuestPSO.hasPS {
+				if ls.rtvVA == 0x1020000000 && hdrDumpOnce.CompareAndSwap(false, true) {
+					_ = os.WriteFile(os.TempDir()+"\\astral_hdr_vs.dxbc", st.dxbcBlobs[ls.gfxGuestPSO.vsHash], 0o644)
+					_ = os.WriteFile(os.TempDir()+"\\astral_hdr_ps.dxbc", st.dxbcBlobs[ls.gfxGuestPSO.psHash], 0o644)
+					slog.Info("ASTRAL_HDR_DUMP", "tgt", fmt.Sprintf("0x%X", ls.rtvVA), "srv", fmt.Sprintf("0x%X", ls.srvVA),
+						"ud", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
+							ls.gfxUserData[0], ls.gfxUserData[1], ls.gfxUserData[2], ls.gfxUserData[3],
+							ls.gfxUserData[4], ls.gfxUserData[5], ls.gfxUserData[6], ls.gfxUserData[7]))
+				}
+				if ls.srvVA == 0x1020000000 && ls.rtvVA != 0x10261C0000 && tonemapDumpOnce.CompareAndSwap(false, true) {
+					_ = os.WriteFile(os.TempDir()+"\\astral_tonemap_vs.dxbc", st.dxbcBlobs[ls.gfxGuestPSO.vsHash], 0o644)
+					_ = os.WriteFile(os.TempDir()+"\\astral_tonemap_ps.dxbc", st.dxbcBlobs[ls.gfxGuestPSO.psHash], 0o644)
+					slog.Info("ASTRAL_TONEMAP_DUMP", "tgt", fmt.Sprintf("0x%X", ls.rtvVA), "srv", fmt.Sprintf("0x%X", ls.srvVA),
+						"ud", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
+							ls.gfxUserData[0], ls.gfxUserData[1], ls.gfxUserData[2], ls.gfxUserData[3],
+							ls.gfxUserData[4], ls.gfxUserData[5], ls.gfxUserData[6], ls.gfxUserData[7]))
+				}
 			}
 			var ibElemSize uint32 = 2
 			if ls.ibFormat == 42 { // DXGI_FORMAT_R32_UINT

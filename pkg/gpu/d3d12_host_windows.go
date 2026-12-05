@@ -1884,7 +1884,10 @@ func (h *HostD3D12) dumpNonBlackOffscreenRTs() {
 	}
 	checked, nonBlackRTs := 0, 0
 	for va, rt := range h.RTCache {
-		if va == 0xFFFFFFFFFFFF0001 || rt == nil || rt.res == 0 || !rt.initClear || checked >= 96 {
+		if va == 0xFFFFFFFFFFFF0001 || rt == nil || rt.res == 0 || !rt.initClear {
+			continue
+		}
+		if checked >= 96 && va != 0x1020000000 && va != 0x101C3A0000 {
 			continue
 		}
 		w, ht := int(rt.width), int(rt.height)

@@ -597,19 +597,16 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	}
 
 	// Suivi non destructif des descripteurs V#/T# chargés par s_load_dwordx4/x8 :
-	// ne corrompt JAMAIS sReg[sdata] (qui garde les vraies constantes float4/matrices CBV),
-	// et recalcule l'index bindless ((sReg[base] + off) >> 5) à la volée au point d'usage MUBUF/MIMG/s_buffer_load !
+	// capture l'index SSA exact dans ResourceDescriptorHeap[] AVANT l'écrasement éventuel de s[sbase]
+	// (crucial pour HDR & Tonemap où s_load_dwordx4 s[8:11], s[8:9] et s_load_dwordx8 s[8:15], s[10:11] écrasent sbase !).
 	var sDescValid [106]bool
-	var sDescBase [106]uint32
-	var sDescOff [106]uint32
-	var sDescSoff [106]uint32
+	var sDescSlot [106]dxil.V
+	nullSlotI32 := m.I32(960000)
+	for i := range sDescSlot {
+		sDescSlot[i] = nullSlotI32
+	}
 	calcBindlessSlot := func(regIdx uint32) dxil.V {
-		heapOff := m.Bin(b, dxil.BinAdd, sReg[sDescBase[regIdx]], m.I32(sDescOff[regIdx]))
-		if sDescSoff[regIdx] < 106 {
-			heapOff = m.Bin(b, dxil.BinAdd, heapOff, sReg[sDescSoff[regIdx]])
-		}
-		rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
-		return m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
+		return sDescSlot[regIdx]
 	}
 	// Lecture source RDNA2/GFX10 -> SSA i32
 	readSrcI32 := func(src, lit uint32) dxil.V {
@@ -1738,6 +1735,19 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					cbDescSlot = off / 32
 					foundCBSlot = true
 				}
+				// Capture l'index ResourceDescriptorHeap[] AVANT d'écraser sReg[sdata..sdata+count-1]
+				// (sdata recouvre fréquemment sbase dans les Pixel Shaders HDR / Tonemap !).
+				var savedDescSlot dxil.V
+				hasSavedDesc := false
+				if !isBufferLoad && (count == 4 || count == 8) && sbase < 106 && sdata < 106 {
+					heapOff := m.Bin(b, dxil.BinAdd, sReg[sbase], m.I32(off))
+					if soff < 106 {
+						heapOff = m.Bin(b, dxil.BinAdd, heapOff, sReg[soff])
+					}
+					rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
+					savedDescSlot = m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(950000)), rawSlot, m.I32(960000))
+					hasSavedDesc = true
+				}
 				// Charge les valeurs depuis la Table de Pages GPU 2 niveaux (t0, space 2) si s[sbase:sbase+1]
 				// contient une adresse virtuelle 64-bit invitée (y compris V# construit en place pour s_buffer_load_dword* :
 				// s[sbase]=vaLo, s[sbase+1]&0xFFFF=vaHi !), sinon repli transparent sur le Root CBV b0/b1.
@@ -1778,12 +1788,9 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 						sDescValid[sdata+k] = false
 					}
 				}
-				// Enregistre aussi la provenance descripteur (sbase, off, soff) pour s_load_dwordx4 (V#) / x8 (T#).
-				if !isBufferLoad && (count == 4 || count == 8) && sbase < 106 && sdata < 106 {
+				if hasSavedDesc {
 					sDescValid[sdata] = true
-					sDescBase[sdata] = sbase
-					sDescOff[sdata] = off
-					sDescSoff[sdata] = soff
+					sDescSlot[sdata] = savedDescSlot
 				}
 				ok = true
 			}
@@ -2294,6 +2301,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		snapState := func() dxilRegState {
 			var st dxilRegState
 			copy(st.s[:], sReg)
+			copy(st.descSlot[:], sDescSlot[:])
 			copy(st.v[:], vReg)
 			st.scc, st.vcc, st.exec = scc, vcc, execMask
 			st.loopIter = loopIter
@@ -2304,6 +2312,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		}
 		loadState := func(st dxilRegState) {
 			copy(sReg, st.s[:])
+			copy(sDescSlot[:], st.descSlot[:])
 			copy(vReg, st.v[:])
 			scc, vcc, execMask = st.scc, st.vcc, st.exec
 			loopIter = st.loopIter

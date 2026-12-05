@@ -31,6 +31,7 @@ type dxilDirtyRegs struct {
 
 type dxilRegState struct {
 	s        [106]dxil.V
+	descSlot [106]dxil.V
 	v        [256]dxil.V
 	scc      dxil.V
 	vcc      dxil.V
@@ -43,6 +44,7 @@ type dxilRegState struct {
 
 type dxilBlockPhis struct {
 	s           map[int]dxil.V
+	descSlot    map[int]dxil.V
 	v           map[int]dxil.V
 	hasSCC      bool
 	scc         dxil.V
@@ -329,6 +331,7 @@ func analyzeDirtyRegs(insts []GFX10Inst, blocks []dxilCFGBlock) dxilDirtyRegs {
 func allocBlockPhis(m *dxil.Module, i32T, i1T, f32T dxil.Ty, blk int, dirty dxilDirtyRegs) *dxilBlockPhis {
 	bp := &dxilBlockPhis{
 		s:        make(map[int]dxil.V),
+		descSlot: make(map[int]dxil.V),
 		v:        make(map[int]dxil.V),
 		expParam: make(map[int][4]dxil.V),
 		expMRT:   make(map[int][4]dxil.V),
@@ -336,6 +339,7 @@ func allocBlockPhis(m *dxil.Module, i32T, i1T, f32T dxil.Ty, blk int, dirty dxil
 	for i := 0; i < 106; i++ {
 		if dirty.s[i] {
 			bp.s[i] = m.Phi(blk, i32T)
+			bp.descSlot[i] = m.Phi(blk, i32T)
 		}
 	}
 	for i := 0; i < 256; i++ {
@@ -423,6 +427,9 @@ func overlayPhis(base dxilRegState, bp *dxilBlockPhis) dxilRegState {
 	for idx, phi := range bp.s {
 		st.s[idx] = phi
 	}
+	for idx, phi := range bp.descSlot {
+		st.descSlot[idx] = phi
+	}
 	for idx, phi := range bp.v {
 		st.v[idx] = phi
 	}
@@ -455,6 +462,12 @@ func wireBlockPhis(m *dxil.Module, bp *dxilBlockPhis, predBlocks []int, predStat
 	for idx, phi := range bp.s {
 		for k, pb := range predBlocks {
 			inc[k] = dxil.PhiIncoming{Val: predStates[k].s[idx], Block: pb}
+		}
+		m.SetPhi(phi, inc)
+	}
+	for idx, phi := range bp.descSlot {
+		for k, pb := range predBlocks {
+			inc[k] = dxil.PhiIncoming{Val: predStates[k].descSlot[idx], Block: pb}
 		}
 		m.SetPhi(phi, inc)
 	}
