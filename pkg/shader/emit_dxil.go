@@ -448,19 +448,48 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			}
 		}
 		// Pré-charge SV_Position (pixel x, y, z, 1/w) dans les VGPRs d'entrée du Pixel Shader
-		// selon SPI_PS_INPUT_ADDR : v0..v3 si pas de barycentriques (passes plein écran Deferred/Bloom/Tonemap),
-		// ou v2..v5 après (i, j) si le shader utilise VINTRP.
+		// selon SPI_PS_INPUT_ADDR : v2..v5 après (i, j) si le shader utilise VINTRP OU si v2/v3 sont lus
+		// avant écriture alors que v0/v1 ne le sont pas (ex: passes plein écran Tonemap/Deferred/Bloom
+		// où SPI_PS_INPUT_ADDR active PERSP_CENTER_ENA sur v0..v1 puis place SV_Position en v2..v5 !).
 		hasVintrp := false
+		var vWritten, vLiveIn [4]bool
+		markVRead := func(src uint32) {
+			if src >= 256 && src < 260 {
+				vi := src - 256
+				if !vWritten[vi] {
+					vLiveIn[vi] = true
+				}
+			}
+		}
+		markVWrite := func(vd uint32) {
+			if vd < 4 {
+				vWritten[vd] = true
+			}
+		}
 		for _, ins := range insts {
 			if ins.Encoding == EncVINTRP {
 				hasVintrp = true
 				break
 			}
+			switch ins.Encoding {
+			case EncVOP1:
+				markVRead(ins.Word0 & 0x1FF)
+				markVWrite((ins.Word0 >> 17) & 0xFF)
+			case EncVOP2:
+				markVRead(ins.Word0 & 0x1FF)
+				markVRead(256 + ((ins.Word0 >> 9) & 0xFF))
+				markVWrite((ins.Word0 >> 17) & 0xFF)
+			case EncVOP3:
+				markVRead(ins.Word1 & 0x1FF)
+				markVRead((ins.Word1 >> 9) & 0x1FF)
+				markVRead((ins.Word1 >> 18) & 0x1FF)
+				markVWrite(ins.Word0 & 0xFF)
+			}
 		}
 		for sigID, el := range sh.Inputs {
 			if el.Kind == 3 { // SV_Position
 				baseV := uint32(0)
-				if hasVintrp {
+				if hasVintrp || ((!vLiveIn[0] && !vLiveIn[1]) && (vLiveIn[2] || vLiveIn[3])) {
 					baseV = 2
 				}
 				for col := uint8(0); col < el.Cols && baseV+uint32(col) < 256; col++ {
