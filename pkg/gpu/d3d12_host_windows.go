@@ -799,9 +799,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				vp := d3d12Viewport{Width: float32(h.Width), Height: float32(h.Height), MinDepth: 0, MaxDepth: 1}
 				sc := d3d12Rect{Right: int32(h.Width), Bottom: int32(h.Height)}
 				_ = comCall(h.CmdList, 46, 1, uintptr(unsafe.Pointer(&drawRTV)), 0, 0) // OMSetRenderTargets
-				_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vp)))        // RSSetViewports
-				_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&sc)))        // RSSetScissorRects
-				_ = comCall(h.CmdList, 20, 4)                                      // IASetPrimitiveTopology(TRIANGLELIST)
+				_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vp)))            // RSSetViewports
+				_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&sc)))            // RSSetScissorRects
+				_ = comCall(h.CmdList, 20, 4)                                          // IASetPrimitiveTopology(TRIANGLELIST)
 				if h.SRVHeap != 0 {
 					if h.SamplerHeap != 0 {
 						heaps := [2]uintptr{h.SRVHeap, h.SamplerHeap}
@@ -887,6 +887,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				rtHasDraws := make(map[uint64]bool, 32)
 				csRootBound := false
 				csDispatchCount := 0
+				cbAllocSlot := uint64(0)
+				const maxCBSlots = uint64(8192) // 128 MiB / 16 KiB -> 0 collision sur 2500+ draws/dispatches
 				for idxPass, d := range draws {
 					if d.IsCompute {
 						if d.HostPSO != 0 && h.ComputeRootSig != 0 && d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
@@ -902,7 +904,10 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									_ = comCall(h.CmdList, 31, 4, h.NullSRVGPU)
 									_ = comCall(h.CmdList, 31, 5, h.NullSRVGPU)
 								}
-								for _, rt := range h.RTCache {
+								for va, rt := range h.RTCache {
+									if va == finalRTVA {
+										continue
+									}
 									if rt != nil && rt.res != 0 {
 										wantState := uint32(0xC0) // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE (G-Buffers lus en SRV par Compute !)
 										if rt.isUAV {
@@ -918,8 +923,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								csRootBound = true
 							}
 							if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
-								cbSlot := uint64(3584+(csDispatchCount%512)) * 16384
-								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 64<<20)[cbSlot : cbSlot+16384]
+								cbSlot := (cbAllocSlot % maxCBSlots) * 16384
+								cbAllocSlot++
+								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 128<<20)[cbSlot : cbSlot+16384]
 								clear(dstCB)
 								if len(d.CBData) > 0 {
 									cpN := len(d.CBData)
@@ -1261,8 +1267,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					_ = comCall(h.CmdList, 25, pso)           // SetPipelineState
 					// Upload Constant Buffers VS (b0, param 0) et PS (b1, param 2) : 16 KiB alignés chacun
 					if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
-						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 64<<20)
-						vsSlot := uint64((idxPass*2)%4096) * 16384
+						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 128<<20)
+						vsSlot := (cbAllocSlot % maxCBSlots) * 16384
+						cbAllocSlot++
 						dstVS := cbAll[vsSlot : vsSlot+16384]
 						clear(dstVS)
 						if len(d.CBData) > 0 {
@@ -1280,7 +1287,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						copy(udVS, d.UserData[:])
 						_ = comCall(h.CmdList, 38, 0, uintptr(h.UploadCBGPU+vsSlot)) // b0 (VS)
 
-						psSlot := uint64((idxPass*2+1)%4096) * 16384
+						psSlot := (cbAllocSlot % maxCBSlots) * 16384
+						cbAllocSlot++
 						dstPS := cbAll[psSlot : psSlot+16384]
 						clear(dstPS)
 						if len(d.PSCBData) > 0 {
@@ -1575,7 +1583,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				prefix = "astral_3d_live"
 			}
 			h.saveReadbackPNG(fmt.Sprintf("%s\\%s_%d.png", os.TempDir(), prefix, h.lastSnap3D))
-			if (h.pending3DIsLive && h.lastSnap3D == 10) || (h.pending3DIsWorld && h.lastSnap3D == 5) {
+			if (h.pending3DIsLive && h.lastSnap3D == 10) || (h.pending3DIsWorld && (h.lastSnap3D == 5 || h.lastSnap3D == 25)) {
 				h.dumpNonBlackOffscreenRTs()
 			}
 			if h.pending3DIsWorld && h.lastSnap3D == 5 {
@@ -1611,6 +1619,29 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						tbl1Hits++
 					}
 				}
+				probeDesc := func(slot uint32) string {
+					if slot >= BindlessMaxSlots {
+						return "OOB"
+					}
+					hv := h.BindlessHashes[slot]
+					var raw [32]byte
+					var nRead uint64
+					gva := GuestDescVAForHostSlot(slot)
+					if gva != 0 {
+						nRead = safeReadGuestPage(gva, raw[:])
+					}
+					if nRead >= 32 {
+						w := unsafe.Slice((*uint32)(unsafe.Pointer(&raw[0])), 8)
+						return fmt.Sprintf("h=%v gva=0x%X w=%08X,%08X,%08X,%08X|%08X,%08X,%08X,%08X", hv != 0, gva, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7])
+					}
+					return fmt.Sprintf("h=%v gva=0x%X nRead=%d", hv != 0, gva, nRead)
+				}
+				slog.Info("ASTRAL_MESH_DESCS",
+					"t0_86", probeDesc(meshTbl0Slot+86),
+					"t0_89", probeDesc(meshTbl0Slot+89),
+					"t1_0", probeDesc(meshTbl1Slot),
+					"t1_2", probeDesc(meshTbl1Slot+2),
+					"t1_4", probeDesc(meshTbl1Slot+4))
 				meshRootVA := uint64(firstMeshUD[6]) | (uint64(firstMeshUD[7]) << 32)
 				if meshRootVA < 0x100000000 {
 					meshRootVA = uint64(firstMeshUD[4]) | (uint64(firstMeshUD[5]) << 32)

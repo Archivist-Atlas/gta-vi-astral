@@ -155,6 +155,7 @@ func classifyGFX10(pc, w0 uint32) GFX10Inst {
 	switch {
 	case (w0 >> 31) == 0:
 		// Encodages vectoriels 32 bits : VOP2, VOP1, VOPC
+		// GFX10/RDNA2 : src0 == 0xF9 (SDWA), 0xFA (DPP16), 0xE9 (DPP8), 0xEA (DPP8FI) -> instruction 8 octets (Word1 = modificateur)
 		switch (w0 >> 25) & 0x3F {
 		case 0x3F:
 			inst.Encoding = EncVOP1
@@ -162,6 +163,10 @@ func classifyGFX10(pc, w0 uint32) GFX10Inst {
 			inst.Encoding = EncVOPC
 		default:
 			inst.Encoding = EncVOP2
+		}
+		src0 := w0 & 0x1FF
+		if src0 == 0xF9 || src0 == 0xFA || src0 == 0xE9 || src0 == 0xEA {
+			inst.Size = 8
 		}
 	case (w0 >> 30) == 0b10:
 		// Encodages scalaires 32 bits : SOP2, SOPK, SOP1, SOPC, SOPP
@@ -232,6 +237,8 @@ func usesLiteral32(enc GFX10Encoding, w0 uint32) bool {
 		return (w0 & 0xFF) == 0xFF
 	case EncSOP2, EncSOPC:
 		return (w0&0xFF) == 0xFF || ((w0>>8)&0xFF) == 0xFF
+	case EncSOPK:
+		return ((w0 >> 23) & 0x1F) == 0x15 // s_setreg_imm32_b32 porte toujours un littéral 32-bit
 	default:
 		return false
 	}

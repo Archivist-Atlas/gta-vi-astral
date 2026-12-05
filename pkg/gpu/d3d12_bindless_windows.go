@@ -42,10 +42,25 @@ var (
 	bindlessMainBase      uintptr
 	bindlessMainCount     uint32
 	bindlessTableMap      = make(map[uintptr]uint32, 4096)
+	bindlessPageToVA      = make(map[uint32]uintptr, 4096)
 	bindlessPendingSet    = make(map[uint32]struct{}, 4096)
 	bindlessNextDynSlot   uint32 = 4096 // Slots 0..4095 = miroir direct du heap principal ; 4096..949999 = tables multi-heaps
 	bindlessPendingTables []bindlessTableReq
 )
+
+// GuestDescVAForHostSlot retourne l'adresse invitée d'un descripteur à partir de son slot hôte (pour diagnostic).
+func GuestDescVAForHostSlot(slot uint32) uint64 {
+	bindlessTouchMu.Lock()
+	defer bindlessTouchMu.Unlock()
+	if bindlessMainBase != 0 && slot < bindlessMainCount {
+		return uint64(bindlessMainBase) + uint64(slot)*32
+	}
+	pageBase := (slot / 2048) * 2048
+	if pva, ok := bindlessPageToVA[pageBase]; ok {
+		return uint64(pva) + uint64(slot-pageBase)*32
+	}
+	return 0
+}
 
 // PendingBindlessCount retourne le nombre de tables Bindless encore en attente de miroir.
 func PendingBindlessCount() int {
@@ -98,12 +113,14 @@ func AllocHostBindlessTable(baseDesc uintptr, count uint32) uint32 {
 		if bindlessNextDynSlot+2048 >= BindlessMaxSlots {
 			// Recyclage propre si plus de 460 pages 64 KiB (940 000 descripteurs) utilisées
 			clear(bindlessTableMap)
+			clear(bindlessPageToVA)
 			clear(bindlessPendingSet)
 			bindlessNextDynSlot = 4096
 		}
 		pageBaseSlot = bindlessNextDynSlot
 		bindlessNextDynSlot += 2048
 		bindlessTableMap[pageVA] = pageBaseSlot
+		bindlessPageToVA[pageBaseSlot] = pageVA
 	}
 	slot = pageBaseSlot + slotInPage
 	if _, queued := bindlessPendingSet[slot]; !queued && len(bindlessPendingTables) < 32768 {
@@ -252,20 +269,28 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 			if off+uint64(byteLen) > bindlessBufCap {
 				return false
 			}
-			if !checkReadableCached(guestVA, byteLen) {
+			nRead := safeReadGuestPage(guestVA, bufSlice[off:off+uint64(byteLen)])
+			if nRead == 0 {
 				return false
 			}
-			src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&guestVA))), byteLen)
-			copy(bufSlice[off:off+uint64(byteLen)], src)
+			if nRead < uint64(byteLen) {
+				clear(bufSlice[off+nRead : off+uint64(byteLen)])
+			}
 			h.bindlessUploadOff = off + uint64(byteLen)
-			h.BindlessBufCache[key] = bindlessBufVal{off: off, hash: fastBufSampleHash(src)}
-		} else if byteLen <= 65536 && checkReadableCached(guestVA, byteLen) {
-			src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&guestVA))), byteLen)
-			hv := fastBufSampleHash(src)
-			if hv != entry.hash {
-				copy(bufSlice[off:off+uint64(byteLen)], src)
-				entry.hash = hv
-				h.BindlessBufCache[key] = entry
+			h.BindlessBufCache[key] = bindlessBufVal{off: off, hash: fastBufSampleHash(bufSlice[off : off+nRead])}
+		} else if byteLen <= 65536 {
+			var tmp [65536]byte
+			nRead := safeReadGuestPage(guestVA, tmp[:byteLen])
+			if nRead > 0 {
+				hv := fastBufSampleHash(tmp[:nRead])
+				if hv != entry.hash {
+					copy(bufSlice[off:off+nRead], tmp[:nRead])
+					if nRead < uint64(byteLen) {
+						clear(bufSlice[off+nRead : off+uint64(byteLen)])
+					}
+					entry.hash = hv
+					h.BindlessBufCache[key] = entry
+				}
 			}
 		}
 
@@ -425,7 +450,7 @@ type d3d12Tex2DUAVDesc struct {
 					h.BindlessHashes[slot] = hash
 					mirroredTex++
 					dirtyCount++
-				} else if dim == 3 && len(deferredTex) < 4 && va >= 0x10000 && h.CmdAlloc != 0 && h.CmdList != 0 {
+				} else if dim == 3 && len(deferredTex) < 32 && va >= 0x10000 && h.CmdAlloc != 0 && h.CmdList != 0 {
 					// Diffère l'upload des nouvelles textures 2D APRÈS la boucle pendingTables pour ne JAMAIS
 					// bloquer le miroir rapide des buffers/RTs des Mesh Shaders et Compute Shaders !
 					tw, th, tfmt, tswz := w[4], w[5], w[1], w[7]&0xFFFF
@@ -454,13 +479,19 @@ type d3d12Tex2DUAVDesc struct {
 				}
 			}
 
-		case 0x55415631: // "UAV1" -> Texture2D UAV si RT offscreen connu (ou dim==3), sinon RWByteAddressBuffer RAW UAV
+		case 0x55415631: // "UAV1" -> Texture2D UAV si RT offscreen connu (ou dim==3), Buffer SRV RAW si va invité lisible, sinon ComputeUAVBuf
 			va := q[3]
 			dim := w[1]
 			if dim == 3 && va >= 0x10000 && h.RTCache[va] == nil && len(h.RTCache) < 200 {
 				_ = h.ensureHostRT(va)
 			}
-			if writeTex2DUAV(slot, va) {
+			if dim == 1 && va >= 0x10000 && writeRawBufferSRV(slot, va, 65536) {
+				// Sur Xbox/RDNA2, un Buffer UAV (V#) est lu directement par s_buffer_load / buffer_load dans les Mesh Shaders
+				// (ex: Table 1 + 0x80). En D3D12 PC, exposer ses vraies données invitées en SRV RAW permet aux Mesh Shaders de le lire !
+				h.BindlessHashes[slot] = hash
+				mirroredBuf++
+				dirtyCount++
+			} else if writeTex2DUAV(slot, va) {
 				h.BindlessHashes[slot] = hash
 				mirroredUAV++
 				dirtyCount++
@@ -533,7 +564,7 @@ type d3d12Tex2DUAVDesc struct {
 		processedTables++
 	}
 	// Upload différé des nouvelles textures 2D (max 4/trame) sur CommandList ouverte, après le miroir rapide des tables
-	if len(deferredTex) > 0 && time.Since(tStart) < 12*time.Millisecond {
+	if len(deferredTex) > 0 && time.Since(tStart) < 25*time.Millisecond {
 		_ = comCall(h.CmdAlloc, 8)
 		_ = comCall(h.CmdList, 10, h.CmdAlloc, 0)
 		for _, dt := range deferredTex {

@@ -970,9 +970,10 @@ func newD3D12XDevice() uintptr {
 				hasYUVVideo = true
 			}
 		}
-		// Ne JAMAIS synchroniser Bindless/PageTable pendant les trames de la vidéo d'intro 4K Bink2 :
-		// garantit 0 ms de latence sur la vidéo et un audio 100 % fluide sans coupures !
-		if !hasYUVVideo && bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
+		// Ne JAMAIS synchroniser Bindless/PageTable pendant la vidéo d'intro 4K Bink2 seule (< 80 draws) :
+		// garantit 0 ms de latence sur la vidéo et un audio 100 % fluide, tout en gardant Bindless/PageTable
+		// actifs dès que la scène 3D (>= 80 draws) démarre même s'il reste un flux vidéo en transition !
+		if (!hasYUVVideo || len(draws) >= 80) && bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
 			tB := time.Now()
 			gpu.SyncHostBindlessHeap(bBase, bCount, isGuestReadable)
 			gpu.SyncHostPageTable(isGuestReadable)
@@ -2211,7 +2212,11 @@ func newD3D12XDevice() uintptr {
 			// Propage l'offset en octets dans le heap bindless vers UserData[rootIdx] pour les shaders DXIL SM 6.6
 			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
 			if udOff < 16 {
-				ls.gfxUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, 256)
+				tblCount := uint32(16)
+				if rootIdx == 0 {
+					tblCount = 128 // Table 0 globale (offsets jusqu'à +0xB20 = slot 89)
+				}
+				ls.gfxUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, tblCount)
 			}
 			foundSRV := false
 			for s := uintptr(0); s < maxSlots; s++ {
@@ -2561,7 +2566,11 @@ func newD3D12XDevice() uintptr {
 			ls := st.getListStateLocked(this)
 			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
 			if udOff < 16 {
-				ls.csUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, 256)
+				tblCount := uint32(16)
+				if rootIdx == 0 {
+					tblCount = 128
+				}
+				ls.csUserData[udOff] = gpu.AllocHostBindlessTable(baseDesc, tblCount)
 			}
 			for s := uintptr(0); s < 8; s++ {
 				slotPtr := baseDesc + s*32

@@ -720,6 +720,8 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		var res dxil.V
 		isFloat := false
 		switch op {
+		case 0x00: // v_nop
+			return true
 		case 0x01: // v_mov_b32
 			res = aI
 		case 0x02: // v_readfirstlane_b32 -> WaveReadLaneFirst
@@ -854,6 +856,14 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 	var cbDescSlot uint32
 	foundCBSlot := false
 
+	hasDSInst := false
+	for _, ins := range insts {
+		if ins.Encoding == EncDS && ((ins.Word0>>18)&0xFF) != 0x35 { // hors ds_swizzle_b32
+			hasDSInst = true
+			break
+		}
+	}
+
 	// Traduction d'une instruction RDNA2/GFX10 dans le bloc courant `b`.
 	// Retourne true si l'instruction est un terminateur SOPP déjà géré par le CFG.
 	emitOneInst := func(ins GFX10Inst) {
@@ -861,8 +871,15 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		switch ins.Encoding {
 		case EncSOPP:
 			op := (ins.Word0 >> 16) & 0x7F
-			if op == 0x0A && (stg == dxil.StageCS || stg == dxil.StageMS) { // s_barrier (légal uniquement en CS/MS)
-				sh.Barrier(b, 3)
+			if op == 0x0A && (stg == dxil.StageCS || stg == dxil.StageMS) && hasDSInst {
+				// Ne jamais émettre SyncThreadGroup (bit 0) dans un bloc potentiellement divergent (exec != all-true)
+				// ni dans un Mesh Shader sans LDS (où s_barrier ne sert qu'au MSG_GS_ALLOC_REQ RDNA2) :
+				// un Barrier(SyncThreadGroup) dans une branche divergente provoque un deadlock/abandon du threadgroup !
+				if execStaticTrue {
+					sh.Barrier(b, 3)
+				} else {
+					sh.Barrier(b, 8) // TGSMFence mémoire seule, 100 % sûr en branche divergente
+				}
 			}
 			ok = true
 
@@ -989,6 +1006,8 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					ok = true
 				case 0x10: // s_mulk_i32
 					sReg[sdst] = m.Bin(b, dxil.BinMul, sReg[sdst], m.I32(uint32(simm)))
+					ok = true
+				case 0x14, 0x15: // s_setreg_b32 / s_setreg_imm32_b32
 					ok = true
 				}
 			} else {
@@ -1140,22 +1159,99 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			op := (ins.Word0 >> 9) & 0xFF
 			vdst := (ins.Word0 >> 17) & 0xFF
 			src0 := ins.Word0 & 0x1FF
-			ok = emitVOP1(op, vdst, readSrcI32(src0, ins.Literal), readSrcF32(src0, ins.Literal), false)
+			if src0 == 0xF9 { // SDWA (Sub-Dword Addressing, 8 octets)
+				w1 := ins.Word1
+				s0Reg := w1 & 0xFF
+				s0IsSGPR := (w1>>23)&1 != 0
+				var raw dxil.V
+				if s0IsSGPR {
+					raw = readSrcI32(s0Reg, 0)
+				} else {
+					raw = vReg[s0Reg]
+				}
+				src0Sel := (w1 >> 16) & 0x7
+				src0Sext := (w1>>19)&1 != 0
+				switch src0Sel {
+				case 0, 1, 2, 3: // BYTE_0..3
+					shAmt := src0Sel * 8
+					if src0Sext {
+						raw = m.Bin(b, dxil.BinAShr, m.Bin(b, dxil.BinShl, raw, m.I32(24-shAmt)), m.I32(24))
+					} else {
+						raw = m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, raw, m.I32(shAmt)), m.I32(0xFF))
+					}
+				case 4, 5: // WORD_0..1
+					shAmt := (src0Sel - 4) * 16
+					if src0Sext {
+						raw = m.Bin(b, dxil.BinAShr, m.Bin(b, dxil.BinShl, raw, m.I32(16-shAmt)), m.I32(16))
+					} else {
+						raw = m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, raw, m.I32(shAmt)), m.I32(0xFFFF))
+					}
+				}
+				aF := applyF32Mod(asF32(raw), (w1>>21)&1 != 0, (w1>>20)&1 != 0)
+				clamp := (w1>>13)&1 != 0
+				ok = emitVOP1(op, vdst, raw, aF, clamp)
+			} else if src0 == 0xFA || src0 == 0xE9 || src0 == 0xEA { // DPP16 / DPP8
+				raw := vReg[ins.Word1&0xFF]
+				ok = emitVOP1(op, vdst, raw, asF32(raw), false)
+			} else {
+				ok = emitVOP1(op, vdst, readSrcI32(src0, ins.Literal), readSrcF32(src0, ins.Literal), false)
+			}
 
 		case EncVOP2:
 			op := (ins.Word0 >> 25) & 0x3F
 			vdst := (ins.Word0 >> 17) & 0xFF
 			vsrc1 := (ins.Word0 >> 9) & 0xFF
 			src0 := ins.Word0 & 0x1FF
-			switch op {
-			case 0x2C, 0x2E: // v_fmamk_f32 / v_madmk_f32
-				writeV(vdst, asI32(sh.FMA(b, readSrcF32(src0, ins.Literal), asF32(m.I32(ins.Literal)), asF32(vReg[vsrc1]))))
-				ok = true
-			case 0x2D, 0x2F: // v_fmaak_f32 / v_madak_f32
-				writeV(vdst, asI32(sh.FMA(b, readSrcF32(src0, ins.Literal), asF32(vReg[vsrc1]), asF32(m.I32(ins.Literal)))))
-				ok = true
-			default:
-				ok = emitVOP2(op, vdst, readSrcI32(src0, ins.Literal), vReg[vsrc1], readSrcF32(src0, ins.Literal), asF32(vReg[vsrc1]), false)
+			if src0 == 0xF9 { // SDWA
+				w1 := ins.Word1
+				s0Reg := w1 & 0xFF
+				var aI dxil.V
+				if (w1>>23)&1 != 0 {
+					aI = readSrcI32(s0Reg, 0)
+				} else {
+					aI = vReg[s0Reg]
+				}
+				bI := vReg[vsrc1]
+				if (w1>>31)&1 != 0 {
+					bI = readSrcI32(vsrc1, 0)
+				}
+				extractSDWA := func(v dxil.V, sel uint32, sext bool) dxil.V {
+					switch sel {
+					case 0, 1, 2, 3:
+						shAmt := sel * 8
+						if sext {
+							return m.Bin(b, dxil.BinAShr, m.Bin(b, dxil.BinShl, v, m.I32(24-shAmt)), m.I32(24))
+						}
+						return m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, v, m.I32(shAmt)), m.I32(0xFF))
+					case 4, 5:
+						shAmt := (sel - 4) * 16
+						if sext {
+							return m.Bin(b, dxil.BinAShr, m.Bin(b, dxil.BinShl, v, m.I32(16-shAmt)), m.I32(16))
+						}
+						return m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, v, m.I32(shAmt)), m.I32(0xFFFF))
+					default:
+						return v
+					}
+				}
+				aI = extractSDWA(aI, (w1>>16)&0x7, (w1>>19)&1 != 0)
+				bI = extractSDWA(bI, (w1>>24)&0x7, (w1>>27)&1 != 0)
+				aF := applyF32Mod(asF32(aI), (w1>>21)&1 != 0, (w1>>20)&1 != 0)
+				bF := applyF32Mod(asF32(bI), (w1>>29)&1 != 0, (w1>>28)&1 != 0)
+				ok = emitVOP2(op, vdst, aI, bI, aF, bF, (w1>>13)&1 != 0)
+			} else if src0 == 0xFA || src0 == 0xE9 || src0 == 0xEA { // DPP16 / DPP8
+				aI := vReg[ins.Word1&0xFF]
+				ok = emitVOP2(op, vdst, aI, vReg[vsrc1], asF32(aI), asF32(vReg[vsrc1]), false)
+			} else {
+				switch op {
+				case 0x2C, 0x2E: // v_fmamk_f32 / v_madmk_f32
+					writeV(vdst, asI32(sh.FMA(b, readSrcF32(src0, ins.Literal), asF32(m.I32(ins.Literal)), asF32(vReg[vsrc1]))))
+					ok = true
+				case 0x2D, 0x2F: // v_fmaak_f32 / v_madak_f32
+					writeV(vdst, asI32(sh.FMA(b, readSrcF32(src0, ins.Literal), asF32(vReg[vsrc1]), asF32(m.I32(ins.Literal)))))
+					ok = true
+				default:
+					ok = emitVOP2(op, vdst, readSrcI32(src0, ins.Literal), vReg[vsrc1], readSrcF32(src0, ins.Literal), asF32(vReg[vsrc1]), false)
+				}
 			}
 
 		case EncVOPC:
@@ -1200,6 +1296,18 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					}
 					ok = true
 				}
+			case op == 0x101: // v_cndmask_b32 en VOP3 : condition = src2 (cI), PAS vcc !
+				// En VOP2 (op=0x01), la condition est implicitement vcc ; en VOP3 (op=0x101), c'est src2 (cI) !
+				// Ignorer src2 cassait TOUS les select/culling Mesh/PS/CS (y compris EXP PRIM dans les Mesh Shaders).
+				selA, selB := aI, bI
+				if absMask != 0 || negMask != 0 {
+					selA, selB = asI32(aF), asI32(bF)
+				}
+				writeV(vdst, m.Select(b, i32ToBool(cI), selB, selA))
+				ok = true
+			case op == 0x128: // v_add_co_ci_u32 en VOP3 : carry-in = src2 (cI)
+				writeV(vdst, m.Bin(b, dxil.BinAdd, m.Bin(b, dxil.BinAdd, aI, bI), m.Select(b, i32ToBool(cI), oneI32, zeroI32)))
+				ok = true
 			case op >= 0x100 && op < 0x140:
 				ok = emitVOP2(op-0x100, vdst, aI, bI, aF, bF, clamp)
 			case op >= 0x180 && op < 0x200:
@@ -1211,8 +1319,43 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				}
 				writeV(vdst, asI32(res))
 				ok = true
-			case op == 0x142 || op == 0x143 || op == 0x36F: // v_mad_i32_i24 / v_mad_u32_u24
+			case op == 0x142 || op == 0x143: // v_mad_i32_i24 / v_mad_u32_u24
 				writeV(vdst, m.Bin(b, dxil.BinAdd, m.Bin(b, dxil.BinMul, aI, bI), cI))
+				ok = true
+			case op == 0x36F: // v_add3_u32 (GFX10)
+				writeV(vdst, m.Bin(b, dxil.BinAdd, m.Bin(b, dxil.BinAdd, aI, bI), cI))
+				ok = true
+			case op == 0x344: // v_perm_b32 (GFX10 : permute 4 octets depuis {aI=hi, bI=lo} selon cI)
+				res := zeroI32
+				for bi := uint32(0); bi < 4; bi++ {
+					sel := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, cI, m.I32(bi*8)), m.I32(0xFF))
+					// 0..3 = octets de bI, 4..7 = octets de aI, 0x0C = 0x00, 0x0D+ = 0xFF
+					byteLo := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, bI, m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAnd, sel, m.I32(3)), m.I32(3))), m.I32(0xFF))
+					byteHi := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, aI, m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAnd, sel, m.I32(3)), m.I32(3))), m.I32(0xFF))
+					picked := m.Select(b, m.Cmp(b, dxil.PredULTI, sel, m.I32(4)), byteLo, byteHi)
+					picked = m.Select(b, m.Cmp(b, dxil.PredEQ, sel, m.I32(0x0C)), zeroI32, picked)
+					picked = m.Select(b, m.Cmp(b, dxil.PredUGEI, sel, m.I32(0x0D)), m.I32(0xFF), picked)
+					if bi > 0 {
+						picked = m.Bin(b, dxil.BinShl, picked, m.I32(bi*8))
+					}
+					res = m.Bin(b, dxil.BinOr, res, picked)
+				}
+				writeV(vdst, res)
+				ok = true
+			case op == 0x345: // v_xad_u32 (GFX10) : (a ^ b) + c
+				writeV(vdst, m.Bin(b, dxil.BinAdd, m.Bin(b, dxil.BinXor, aI, bI), cI))
+				ok = true
+			case op == 0x347: // v_add_lshl_u32 (GFX10) : (a + b) << (c & 31)
+				writeV(vdst, m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAdd, aI, bI), m.Bin(b, dxil.BinAnd, cI, m.I32(31))))
+				ok = true
+			case op == 0x370: // v_lshl_or_b32 (GFX10) : (a << (b & 31)) | c
+				writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinShl, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), cI))
+				ok = true
+			case op == 0x371: // v_and_or_b32 (GFX10) : (a & b) | c
+				writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinAnd, aI, bI), cI))
+				ok = true
+			case op == 0x372: // v_or3_b32 (GFX10) : a | b | c
+				writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinOr, aI, bI), cI))
 				ok = true
 			case op == 0x169: // v_mul_lo_u32
 				writeV(vdst, m.Bin(b, dxil.BinMul, aI, bI))
@@ -1369,6 +1512,129 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					res = m.Bin(b, dxil.BinOr, res, m.Bin(b, dxil.BinShl, pick, m.I32(byteIdx*8)))
 				}
 				writeV(vdst, res)
+				ok = true
+			case op == 0x342 || op == 0x343: // v_interp_p1ll_f16 / v_interp_p1lv_f16 (étape 1 d'interpolation FP16 PS)
+				ok = true
+			case op == 0x35A: // v_interp_p2_f16 (étape 2 d'interpolation FP16 PS -> écrit f16 dans vdst)
+				if stg == dxil.StagePS {
+					attr := src0 & 0x3F
+					ch := uint8((src0 >> 6) & 0x3)
+					nonPosIdx := uint32(0)
+					for sigID, el := range sh.Inputs {
+						if el.Kind == 3 {
+							continue
+						}
+						if nonPosIdx == attr {
+							if ch < el.Cols {
+								valF := sh.LoadInputF32(b, uint32(sigID), zeroI32, ch)
+								h16 := f32ToF16(valF)
+								if (ins.Word0>>14)&1 != 0 { // op_sel[3] : mot haut [31:16]
+									writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinAnd, vReg[vdst], m.I32(0xFFFF)), m.Bin(b, dxil.BinShl, h16, m.I32(16))))
+								} else {
+									writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinAnd, vReg[vdst], m.I32(0xFFFF0000)), h16))
+								}
+							}
+							break
+						}
+						nonPosIdx++
+					}
+				}
+				ok = true
+			}
+
+		case EncVOP3P:
+			op := (ins.Word0 >> 16) & 0x7F
+			vdst := ins.Word0 & 0xFF
+			negHi := (ins.Word0 >> 8) & 0x7
+			opSel := (ins.Word0 >> 11) & 0x7
+			opSelHi := ((ins.Word0 >> 14) & 0x1) | (((ins.Word1 >> 27) & 0x3) << 1)
+			clamp := ((ins.Word0 >> 15) & 1) != 0
+			negLo := (ins.Word1 >> 29) & 0x7
+			s0 := ins.Word1 & 0x1FF
+			s1 := (ins.Word1 >> 9) & 0x1FF
+			s2 := (ins.Word1 >> 18) & 0x1FF
+			aI, bI, cI := readSrcI32(s0, ins.Literal), readSrcI32(s1, ins.Literal), readSrcI32(s2, ins.Literal)
+			mixOpF32 := func(v dxil.V, bit uint32) dxil.V {
+				var f dxil.V
+				if (opSelHi>>bit)&1 == 0 {
+					f = asF32(v)
+				} else {
+					hv := v
+					if (opSel>>bit)&1 != 0 {
+						hv = m.Bin(b, dxil.BinLShr, v, m.I32(16))
+					}
+					f = f16ToF32(hv)
+				}
+				return applyF32Mod(f, (negHi>>bit)&1 != 0, (negLo>>bit)&1 != 0)
+			}
+			pkLaneF32 := func(v dxil.V, bit uint32, hiLane bool) dxil.V {
+				useHi := ((opSel >> bit) & 1) != 0
+				if hiLane {
+					useHi = ((opSelHi >> bit) & 1) != 0
+				}
+				hv := v
+				if useHi {
+					hv = m.Bin(b, dxil.BinLShr, v, m.I32(16))
+				}
+				neg := ((negLo >> bit) & 1) != 0
+				if hiLane {
+					neg = ((negHi >> bit) & 1) != 0
+				}
+				return applyF32Mod(f16ToF32(hv), false, neg)
+			}
+			switch op {
+			case 0x20, 0x21, 0x22: // v_fma_mix_f32 / v_fma_mixlo_f16 / v_fma_mixhi_f16
+				res := sh.FMA(b, mixOpF32(aI, 0), mixOpF32(bI, 1), mixOpF32(cI, 2))
+				if clamp {
+					res = sh.UnaryF32(b, 7, res)
+				}
+				switch op {
+				case 0x20:
+					writeV(vdst, asI32(res))
+				case 0x21:
+					lo := f32ToF16(res)
+					writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinAnd, vReg[vdst], m.I32(0xFFFF0000)), lo))
+				case 0x22:
+					hi := m.Bin(b, dxil.BinShl, f32ToF16(res), m.I32(16))
+					writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinAnd, vReg[vdst], m.I32(0xFFFF)), hi))
+				}
+				ok = true
+			case 0x0E: // v_pk_fma_f16
+				rLo := sh.FMA(b, pkLaneF32(aI, 0, false), pkLaneF32(bI, 1, false), pkLaneF32(cI, 2, false))
+				rHi := sh.FMA(b, pkLaneF32(aI, 0, true), pkLaneF32(bI, 1, true), pkLaneF32(cI, 2, true))
+				if clamp {
+					rLo = sh.UnaryF32(b, 7, rLo)
+					rHi = sh.UnaryF32(b, 7, rHi)
+				}
+				writeV(vdst, m.Bin(b, dxil.BinOr, f32ToF16(rLo), m.Bin(b, dxil.BinShl, f32ToF16(rHi), m.I32(16))))
+				ok = true
+			case 0x0F: // v_pk_add_f16
+				rLo := m.Bin(b, dxil.BinAdd, pkLaneF32(aI, 0, false), pkLaneF32(bI, 1, false))
+				rHi := m.Bin(b, dxil.BinAdd, pkLaneF32(aI, 0, true), pkLaneF32(bI, 1, true))
+				if clamp {
+					rLo = sh.UnaryF32(b, 7, rLo)
+					rHi = sh.UnaryF32(b, 7, rHi)
+				}
+				writeV(vdst, m.Bin(b, dxil.BinOr, f32ToF16(rLo), m.Bin(b, dxil.BinShl, f32ToF16(rHi), m.I32(16))))
+				ok = true
+			case 0x10: // v_pk_mul_f16
+				rLo := m.Bin(b, dxil.BinMul, pkLaneF32(aI, 0, false), pkLaneF32(bI, 1, false))
+				rHi := m.Bin(b, dxil.BinMul, pkLaneF32(aI, 0, true), pkLaneF32(bI, 1, true))
+				if clamp {
+					rLo = sh.UnaryF32(b, 7, rLo)
+					rHi = sh.UnaryF32(b, 7, rHi)
+				}
+				writeV(vdst, m.Bin(b, dxil.BinOr, f32ToF16(rLo), m.Bin(b, dxil.BinShl, f32ToF16(rHi), m.I32(16))))
+				ok = true
+			case 0x11: // v_pk_min_f16
+				rLo := sh.BinaryF32(b, 36, pkLaneF32(aI, 0, false), pkLaneF32(bI, 1, false))
+				rHi := sh.BinaryF32(b, 36, pkLaneF32(aI, 0, true), pkLaneF32(bI, 1, true))
+				writeV(vdst, m.Bin(b, dxil.BinOr, f32ToF16(rLo), m.Bin(b, dxil.BinShl, f32ToF16(rHi), m.I32(16))))
+				ok = true
+			case 0x12: // v_pk_max_f16
+				rLo := sh.BinaryF32(b, 35, pkLaneF32(aI, 0, false), pkLaneF32(bI, 1, false))
+				rHi := sh.BinaryF32(b, 35, pkLaneF32(aI, 0, true), pkLaneF32(bI, 1, true))
+				writeV(vdst, m.Bin(b, dxil.BinOr, f32ToF16(rLo), m.Bin(b, dxil.BinShl, f32ToF16(rHi), m.I32(16))))
 				ok = true
 			}
 
@@ -1664,6 +1930,9 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				m.Store(b, getLDSPtr(m.Bin(b, dxil.BinAdd, vReg[vaddr], m.I32(off0*4))), vReg[data0])
 				m.Store(b, getLDSPtr(m.Bin(b, dxil.BinAdd, vReg[vaddr], m.I32(off1*4))), vReg[data1])
 				ok = true
+			case 0x35: // ds_swizzle_b32 (dérivées ddx/ddy quad-swizzle PS : repli sur vReg[vaddr] pour éviter ddx=val-0)
+				writeV(vdst, vReg[vaddr])
+				ok = true
 			case 0x36: // ds_read_b32
 				writeV(vdst, m.Load(b, getLDSPtr(baseAddr)))
 				ok = true
@@ -1889,13 +2158,43 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				i2 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(20)), m.I32(127)))
 				sh.EmitIndices(b, meshTid, i0, i1, i2)
 			case target < 4: // mrt0..3
-				for c := 0; c < 4; c++ {
-					if (en>>c)&1 != 0 {
-						val := asF32(vReg[vsrc[c]])
+				compr := ((ins.Word0 >> 10) & 1) != 0
+				if compr {
+					// Mode RDNA2 compressé FP16 (compr=1) : vsrc[0] = {R_f16, G_f16}, vsrc[1] = {B_f16, A_f16} !
+					// Sans décompression, les 2xFP16 packés (ex: 0x38003800 = 0.5,0.5) étaient réinterprétés en float32 = 3e-5 (noir) !
+					if (en & 0x3) != 0 {
+						p0 := vReg[vsrc[0]]
+						rVal := f16ToF32(p0)
+						gVal := f16ToF32(m.Bin(b, dxil.BinLShr, p0, m.I32(16)))
 						if execStaticTrue {
-							expMRT[target][c] = val
+							expMRT[target][0] = rVal
+							expMRT[target][1] = gVal
 						} else {
-							expMRT[target][c] = m.Select(b, execMask, val, expMRT[target][c])
+							expMRT[target][0] = m.Select(b, execMask, rVal, expMRT[target][0])
+							expMRT[target][1] = m.Select(b, execMask, gVal, expMRT[target][1])
+						}
+					}
+					if (en & 0xC) != 0 {
+						p1 := vReg[vsrc[1]]
+						bVal := f16ToF32(p1)
+						aVal := f16ToF32(m.Bin(b, dxil.BinLShr, p1, m.I32(16)))
+						if execStaticTrue {
+							expMRT[target][2] = bVal
+							expMRT[target][3] = aVal
+						} else {
+							expMRT[target][2] = m.Select(b, execMask, bVal, expMRT[target][2])
+							expMRT[target][3] = m.Select(b, execMask, aVal, expMRT[target][3])
+						}
+					}
+				} else {
+					for c := 0; c < 4; c++ {
+						if (en>>c)&1 != 0 {
+							val := asF32(vReg[vsrc[c]])
+							if execStaticTrue {
+								expMRT[target][c] = val
+							} else {
+								expMRT[target][c] = m.Select(b, execMask, val, expMRT[target][c])
+							}
 						}
 					}
 				}
