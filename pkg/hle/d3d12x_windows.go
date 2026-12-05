@@ -156,6 +156,8 @@ type cmdListState struct {
 	topology    uint32
 	rtvCount    uint32
 	rtvVA       uint64
+	rtvW        uint32
+	rtvH        uint32
 	extraRTVVAs [3]uint64
 	hasDSV      bool
 	rootVA      uintptr
@@ -1266,6 +1268,8 @@ func newD3D12XDevice() uintptr {
 				HostPSO:        ls.hostPSO,
 				IsDXIL:         ls.isDXIL,
 				TargetVA:       ls.rtvVA,
+				TargetW:        ls.rtvW,
+				TargetH:        ls.rtvH,
 				ExtraTargetVAs: ls.extraRTVVAs,
 				NumTargets:     ls.rtvCount,
 				SRVGuestVA:     ls.srvVA,
@@ -1545,17 +1549,25 @@ func newD3D12XDevice() uintptr {
 			st.lastClearColor = c
 			st.hasClearColor = true
 			var rtvVA uint64
-			if res := st.rtvResources[rtvHandle]; res != 0 {
-				rtvVA = st.resGPUAddrs[res]
+			var rtvW, rtvH uint32
+			var res uintptr
+			if r := st.rtvResources[rtvHandle]; r != 0 {
+				res = r
 			} else if rtvHandle >= 0x10000 && rtvHandle < 0x800000000000 && *(*uint32)(osPtr(rtvHandle)) == 0x52545631 {
-				if res := *(*uintptr)(osPtr(rtvHandle + 8)); res != 0 {
-					rtvVA = st.resGPUAddrs[res]
+				res = *(*uintptr)(osPtr(rtvHandle + 8))
+			}
+			if res != 0 {
+				rtvVA = st.resGPUAddrs[res]
+				if d, ok := st.resDescs[res]; ok {
+					rtvW, rtvH = uint32(d.Width), d.Height
 				}
 			}
 			if rtvVA != 0 && len(st.listDraws[this]) < 2048 {
 				st.listDraws[this] = append(st.listDraws[this], gpu.HostDrawPass{
 					IsClear:    true,
 					TargetVA:   rtvVA,
+					TargetW:    rtvW,
+					TargetH:    rtvH,
 					ClearColor: c,
 				})
 			}
@@ -2387,7 +2399,7 @@ func newD3D12XDevice() uintptr {
 		hasDSV := dsvPtr >= 0x10000 && dsvPtr < 0x800000000000
 		if nr > 0 && nr <= 8 && rtvsPtr >= 0x10000 && rtvsPtr < 0x800000000000 {
 			st.mu.Lock()
-			resolveRTV := func(h uintptr) uint64 {
+			resolveRTV := func(h uintptr) (uint64, uint32, uint32) {
 				var res uintptr
 				if r, ok := st.rtvResources[h]; ok {
 					res = r
@@ -2395,12 +2407,17 @@ func newD3D12XDevice() uintptr {
 					res = *(*uintptr)(osPtr(h + 8))
 				}
 				if res != 0 {
-					return st.resGPUAddrs[res]
+					var w, ht uint32
+					if d, ok := st.resDescs[res]; ok {
+						w, ht = uint32(d.Width), d.Height
+					}
+					return st.resGPUAddrs[res], w, ht
 				}
-				return 0
+				return 0, 0, 0
 			}
 			baseH := *(*uintptr)(osPtr(rtvsPtr))
 			var vas [4]uint64
+			var w0, h0 uint32
 			for i := uint32(0); i < nr && i < 4; i++ {
 				var h uintptr
 				if single != 0 {
@@ -2408,8 +2425,11 @@ func newD3D12XDevice() uintptr {
 				} else {
 					h = *(*uintptr)(osPtr(rtvsPtr + uintptr(i)*8))
 				}
-				va := resolveRTV(h)
+				va, w, ht := resolveRTV(h)
 				vas[i] = va
+				if i == 0 {
+					w0, h0 = w, ht
+				}
 				if va != 0 {
 					st.rtvSeenVAs[va] = true
 				}
@@ -2417,6 +2437,8 @@ func newD3D12XDevice() uintptr {
 			ls := st.getListStateLocked(this)
 			ls.rtvCount = nr
 			ls.rtvVA = vas[0]
+			ls.rtvW = w0
+			ls.rtvH = h0
 			ls.extraRTVVAs = [3]uint64{vas[1], vas[2], vas[3]}
 			ls.hasDSV = hasDSV
 			st.mu.Unlock()
@@ -2426,8 +2448,26 @@ func newD3D12XDevice() uintptr {
 		ls := st.getListStateLocked(this)
 		ls.rtvCount = nr
 		ls.rtvVA = 0
+		ls.rtvW = 0
+		ls.rtvH = 0
 		ls.extraRTVVAs = [3]uint64{}
 		ls.hasDSV = hasDSV
+		st.mu.Unlock()
+		return 0
+	})
+	cbListClearDSV := syscall.NewCallback(func(this, dsvHandle, clearFlags, depthBits, stencil, numRects, rects uintptr) uintptr {
+		listSlotHits[51].Add(1)
+		st.mu.Lock()
+		ls := st.getListStateLocked(this)
+		if len(st.listDraws[this]) < 4096 {
+			// RAGE 9 utilise Reverse-Z (ClearDepth = 0.0)
+			st.listDraws[this] = append(st.listDraws[this], gpu.HostDrawPass{
+				IsDepthClear: true,
+				ClearDepth:   0.0,
+				TargetW:      ls.rtvW,
+				TargetH:      ls.rtvH,
+			})
+		}
 		st.mu.Unlock()
 		return 0
 	})
@@ -2665,7 +2705,13 @@ func newD3D12XDevice() uintptr {
 			}
 		}
 		if cnt == 0 {
-			return 0
+			if (cs.kind == 2 || cs.kind == 10) && uint32(maxCount) > 0 {
+				// Le CountBuffer peut être rempli sur GPU par un Compute Shader de culling (0 en RAM CPU à l'enregistrement) :
+				// conserver au moins 1 appel GPU-driven ExecuteIndirect.
+				cnt = 1
+			} else {
+				return 0
+			}
 		}
 		if cnt > 64 {
 			cnt = 64
@@ -2712,114 +2758,123 @@ func newD3D12XDevice() uintptr {
 				gx := *(*uint32)(osPtr(ea + 0))
 				gy := *(*uint32)(osPtr(ea + 4))
 				gz := *(*uint32)(osPtr(ea + 8))
-				if gx > 0 && gx <= 65536 && gy > 0 && gy <= 65536 && gz > 0 && gz <= 65536 {
-					st.dispatchCalls.Add(1)
-					st.mu.Lock()
-					ls := st.getListStateLocked(this)
-					if ls.hostCSPSO != 0 && len(st.listDraws[this]) < 4096 {
-						dp := gpu.HostDrawPass{
-							IsCompute: true, MeshX: gx, MeshY: gy, MeshZ: gz, HostPSO: ls.hostCSPSO, UserData: ls.csUserData,
-						}
-						csVA, csSz := ls.csRootVA, ls.csRootSize
-						if csVA < 0x10000 {
-							csVA, csSz = ls.rootVA, ls.rootSize
-						}
-						if csVA >= 0x10000 {
-							if csSz < 256 {
-								csSz = 256
-							}
-							if csSz > 4096 {
-								csSz = 4096
-							}
-							if isGuestReadable(csVA, uint64(csSz)) {
-								dp.CBData = make([]byte, csSz)
-								copy(dp.CBData, unsafe.Slice((*byte)(osPtr(csVA)), csSz))
-							}
-						}
-						st.listDraws[this] = append(st.listDraws[this], dp)
+				argAddr := argVA + offI
+				gpu.RegisterHostGPUBufferPriority(argAddr, 65536)
+				if gx > 65536 || gy > 65536 || gz > 65536 {
+					gx, gy, gz = 0, 0, 0
+				}
+				st.dispatchCalls.Add(1)
+				st.mu.Lock()
+				ls := st.getListStateLocked(this)
+				if ls.hostCSPSO != 0 && len(st.listDraws[this]) < 4096 {
+					dp := gpu.HostDrawPass{
+						IsCompute: true, MeshX: gx, MeshY: gy, MeshZ: gz, IndirectArgVA: argAddr, HostPSO: ls.hostCSPSO, UserData: ls.csUserData,
 					}
-					st.mu.Unlock()
-					if indirectDrawOnce.CompareAndSwap(false, true) {
-						slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif", "kind", "DISPATCH", "count", cnt, "x", gx, "y", gy, "z", gz)
+					csVA, csSz := ls.csRootVA, ls.csRootSize
+					if csVA < 0x10000 {
+						csVA, csSz = ls.rootVA, ls.rootSize
 					}
+					if csVA >= 0x10000 {
+						if csSz < 256 {
+							csSz = 256
+						}
+						if csSz > 4096 {
+							csSz = 4096
+						}
+						if isGuestReadable(csVA, uint64(csSz)) {
+							dp.CBData = make([]byte, csSz)
+							copy(dp.CBData, unsafe.Slice((*byte)(osPtr(csVA)), csSz))
+						}
+					}
+					st.listDraws[this] = append(st.listDraws[this], dp)
+				}
+				st.mu.Unlock()
+				if indirectDrawOnce.CompareAndSwap(false, true) {
+					slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif (GPU-driven)", "kind", "DISPATCH", "count", cnt, "x", gx, "y", gy, "z", gz, "argVA", fmt.Sprintf("0x%X", argAddr))
 				}
 			} else if cs.kind == 10 { // DISPATCH_MESH (12 octets : x, y, z)
 				gx := *(*uint32)(osPtr(ea + 0))
 				gy := *(*uint32)(osPtr(ea + 4))
 				gz := *(*uint32)(osPtr(ea + 8))
-				if gx > 0 && gx <= 65536 && gy > 0 && gy <= 65536 && gz > 0 && gz <= 65536 {
-					st.drawCalls.Add(1)
-					st.mu.Lock()
-					ls := st.getListStateLocked(this)
-					if ls.hostMeshPSO == 0 && ls.meshGuestPSO != nil && ls.meshGuestPSO.hasMS {
-						gp := ls.meshGuestPSO
-						if gp.hostPSO == 0 {
-							var mk [32]byte
-							copy(mk[0:16], gp.msHash[:])
-							if gp.hasPS {
-								copy(mk[16:32], gp.psHash[:])
-							}
-							if cm, ok := st.meshPSOCache[mk]; ok && cm.hostPSO != 0 {
-								gp.hostPSO = cm.hostPSO
-								gp.isDXIL = true
-							}
+				argAddr := argVA + offI
+				gpu.RegisterHostGPUBufferPriority(argAddr, 65536)
+				if gx > 65536 || gy > 65536 || gz > 65536 {
+					gx, gy, gz = 0, 0, 0
+				}
+				st.drawCalls.Add(1)
+				st.mu.Lock()
+				ls := st.getListStateLocked(this)
+				if ls.hostMeshPSO == 0 && ls.meshGuestPSO != nil && ls.meshGuestPSO.hasMS {
+					gp := ls.meshGuestPSO
+					if gp.hostPSO == 0 {
+						var mk [32]byte
+						copy(mk[0:16], gp.msHash[:])
+						if gp.hasPS {
+							copy(mk[16:32], gp.psHash[:])
 						}
-						if gp.hostPSO != 0 {
-							ls.hostMeshPSO = gp.hostPSO
-						}
-					}
-					if ls.hostMeshPSO != 0 && len(st.listDraws[this]) < 4096 {
-						pass := gpu.HostDrawPass{
-							IsMesh:         true,
-							IsDepthOnly:    ls.rtvCount == 0 && ls.rtvVA == 0 && ls.meshGuestPSO != nil && !ls.meshGuestPSO.hasPS,
-							MeshX:          gx,
-							MeshY:          gy,
-							MeshZ:          gz,
-							HasDSV:         ls.hasDSV,
-							HostPSO:        ls.hostMeshPSO,
-							IsDXIL:         true,
-							TargetVA:       ls.rtvVA,
-							ExtraTargetVAs: ls.extraRTVVAs,
-							NumTargets:     ls.rtvCount,
-							SRVGuestVA:     ls.srvVA,
-							UserData:       ls.gfxUserData,
-						}
-						if ls.rootVA >= 0x10000 {
-							cbLen := ls.rootSize
-							if cbLen < 1024 {
-								cbLen = 1024
-							}
-							if cbLen > 16384 {
-								cbLen = 16384
-							}
-							if avail := guestReadableLen(ls.rootVA, uint64(cbLen)); avail > 0 {
-								pass.CBData = make([]byte, avail)
-								copy(pass.CBData, unsafe.Slice((*byte)(osPtr(ls.rootVA)), avail))
-							}
-						}
-						st.listDraws[this] = append(st.listDraws[this], pass)
-						if os.Getenv("ASTRAL_3D_SCREENSHOT") == "1" && ls.rtvVA != 0 && ls.meshGuestPSO != nil && ls.meshGuestPSO.hasPS && meshDumpOnce.CompareAndSwap(false, true) {
-							msRaw := st.dxbcBlobs[ls.meshGuestPSO.msHash]
-							psRaw := st.dxbcBlobs[ls.meshGuestPSO.psHash]
-							if len(msRaw) > 0 {
-								_ = os.WriteFile(os.TempDir()+"\\astral_first_ms.dxbc", msRaw, 0o644)
-							}
-							if len(psRaw) > 0 {
-								_ = os.WriteFile(os.TempDir()+"\\astral_first_ps.dxbc", psRaw, 0o644)
-							}
-							slog.Info("ASTRAL_FIRST_MESH_DUMP",
-								"gx", gx, "gy", gy, "gz", gz,
-								"tgt", fmt.Sprintf("0x%X", ls.rtvVA),
-								"msLen", len(msRaw), "psLen", len(psRaw),
-								"ud", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
-									ls.gfxUserData[0], ls.gfxUserData[1], ls.gfxUserData[2], ls.gfxUserData[3],
-									ls.gfxUserData[4], ls.gfxUserData[5], ls.gfxUserData[6], ls.gfxUserData[7]))
+						if cm, ok := st.meshPSOCache[mk]; ok && cm.hostPSO != 0 {
+							gp.hostPSO = cm.hostPSO
+							gp.isDXIL = true
 						}
 					}
-					st.mu.Unlock()
-					if indirectMeshOnce.CompareAndSwap(false, true) {
-						slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif", "kind", "DISPATCH_MESH", "count", cnt, "x", gx, "y", gy, "z", gz)
+					if gp.hostPSO != 0 {
+						ls.hostMeshPSO = gp.hostPSO
 					}
+				}
+				if ls.hostMeshPSO != 0 && len(st.listDraws[this]) < 4096 {
+					pass := gpu.HostDrawPass{
+						IsMesh:         true,
+						IsDepthOnly:    ls.rtvCount == 0 && ls.rtvVA == 0 && ls.meshGuestPSO != nil && !ls.meshGuestPSO.hasPS,
+						MeshX:          gx,
+						MeshY:          gy,
+						MeshZ:          gz,
+						IndirectArgVA:  argAddr,
+						HasDSV:         ls.hasDSV,
+						HostPSO:        ls.hostMeshPSO,
+						IsDXIL:         true,
+						TargetVA:       ls.rtvVA,
+						TargetW:        ls.rtvW,
+						TargetH:        ls.rtvH,
+						ExtraTargetVAs: ls.extraRTVVAs,
+						NumTargets:     ls.rtvCount,
+						SRVGuestVA:     ls.srvVA,
+						UserData:       ls.gfxUserData,
+					}
+					if ls.rootVA >= 0x10000 {
+						cbLen := ls.rootSize
+						if cbLen < 1024 {
+							cbLen = 1024
+						}
+						if cbLen > 16384 {
+							cbLen = 16384
+						}
+						if avail := guestReadableLen(ls.rootVA, uint64(cbLen)); avail > 0 {
+							pass.CBData = make([]byte, avail)
+							copy(pass.CBData, unsafe.Slice((*byte)(osPtr(ls.rootVA)), avail))
+						}
+					}
+					st.listDraws[this] = append(st.listDraws[this], pass)
+					if os.Getenv("ASTRAL_3D_SCREENSHOT") == "1" && ls.rtvVA != 0 && ls.meshGuestPSO != nil && ls.meshGuestPSO.hasPS && meshDumpOnce.CompareAndSwap(false, true) {
+						msRaw := st.dxbcBlobs[ls.meshGuestPSO.msHash]
+						psRaw := st.dxbcBlobs[ls.meshGuestPSO.psHash]
+						if len(msRaw) > 0 {
+							_ = os.WriteFile(os.TempDir()+"\\astral_first_ms.dxbc", msRaw, 0o644)
+						}
+						if len(psRaw) > 0 {
+							_ = os.WriteFile(os.TempDir()+"\\astral_first_ps.dxbc", psRaw, 0o644)
+						}
+						slog.Info("ASTRAL_FIRST_MESH_DUMP",
+							"gx", gx, "gy", gy, "gz", gz,
+							"tgt", fmt.Sprintf("0x%X", ls.rtvVA),
+							"msLen", len(msRaw), "psLen", len(psRaw),
+							"ud", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
+								ls.gfxUserData[0], ls.gfxUserData[1], ls.gfxUserData[2], ls.gfxUserData[3],
+								ls.gfxUserData[4], ls.gfxUserData[5], ls.gfxUserData[6], ls.gfxUserData[7]))
+					}
+				}
+				st.mu.Unlock()
+				if indirectMeshOnce.CompareAndSwap(false, true) {
+					slog.Info("ID3D12GraphicsCommandListX!ExecuteIndirect actif (GPU-driven)", "kind", "DISPATCH_MESH", "count", cnt, "x", gx, "y", gy, "z", gz, "argVA", fmt.Sprintf("0x%X", argAddr))
 				}
 			} else { // DRAW_INDEXED (20 octets)
 				idxCount := *(*uint32)(osPtr(ea + 0))
@@ -2884,6 +2939,7 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[47] = cbListSetIB               // IASetIndexBuffer (Xbox #47 = PC #43)
 	cmdListSlots[48] = cbListSetVB               // IASetVertexBuffers (Xbox #48 = PC #44)
 	cmdListSlots[50] = cbListSetRTVs             // OMSetRenderTargets (Xbox #50 = PC #46)
+	cmdListSlots[51] = cbListClearDSV            // ClearDepthStencilView (Xbox #51 = PC #47)
 	cmdListSlots[52] = cbListClearRTV            // ClearRenderTargetView (Xbox slot 52 = PC slot 48)
 	cmdListSlots[60] = cbListCopyMem             // CopyMemoryToMemoryX (2020, 0x1E0)
 	cmdListSlots[61] = cbListExecuteIndirect     // ExecuteIndirect (2026 +2, 0x1E8)
@@ -2935,6 +2991,8 @@ func newD3D12XDevice() uintptr {
 					HostPSO:        ls.hostMeshPSO,
 					IsDXIL:         true,
 					TargetVA:       ls.rtvVA,
+					TargetW:        ls.rtvW,
+					TargetH:        ls.rtvH,
 					ExtraTargetVAs: ls.extraRTVVAs,
 					NumTargets:     ls.rtvCount,
 					SRVGuestVA:     ls.srvVA,

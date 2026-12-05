@@ -37,6 +37,18 @@ func TestEmitDXILCFGLoopAndBranchHardwareD3D12(t *testing.T) {
 	}
 	defer comCallShaderTest(dev, 2)
 
+	type rootDesc struct {
+		ShaderRegister uint32
+		RegisterSpace  uint32
+	}
+	type rootParam struct {
+		ParameterType uint32
+		_pad0         uint32
+		Desc          rootDesc
+		_pad1         [2]uint32
+		ShaderVis     uint32
+		_pad2         uint32
+	}
 	type rsDesc struct {
 		NumParameters     uint32
 		_pad0             uint32
@@ -47,7 +59,14 @@ func TestEmitDXILCFGLoopAndBranchHardwareD3D12(t *testing.T) {
 		Flags             uint32
 		_pad2             uint32
 	}
-	desc := rsDesc{Flags: 0x01 | 0x400 | 0x800}
+	params := []rootParam{
+		{ParameterType: 3, Desc: rootDesc{ShaderRegister: 0, RegisterSpace: 2}, ShaderVis: 0}, // Root SRV t0, space 2 (PageTable)
+	}
+	desc := rsDesc{
+		NumParameters: uint32(len(params)),
+		Parameters:    uintptr(unsafe.Pointer(&params[0])),
+		Flags:         0x01 | 0x400 | 0x800,
+	}
 	var blob, errBlob uintptr
 	hr, _, _ = serRootSig.Call(uintptr(unsafe.Pointer(&desc)), 1, uintptr(unsafe.Pointer(&blob)), uintptr(unsafe.Pointer(&errBlob)))
 	if errBlob != 0 {

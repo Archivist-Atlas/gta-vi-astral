@@ -483,7 +483,7 @@ type d3d12Tex2DUAVDesc struct {
 			va := q[3]
 			dim := w[1]
 			if dim == 3 && va >= 0x10000 && h.RTCache[va] == nil && len(h.RTCache) < 200 {
-				_ = h.ensureHostRT(va)
+				_ = h.ensureHostRT(va, 0, 0)
 			}
 			if dim == 1 && va >= 0x10000 && writeRawBufferSRV(slot, va, 65536) {
 				// Sur Xbox/RDNA2, un Buffer UAV (V#) est lu directement par s_buffer_load / buffer_load dans les Mesh Shaders

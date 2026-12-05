@@ -294,6 +294,32 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		}
 		return res
 	}
+	// storeToGuestVA écrit jusqu'à 4 dwords dans le PagePoolBuf VRAM DEFAULT via le slot UAV jumelé (+20000)
+	// de la Table de Pages GPU 2 niveaux (t0, space 2) : persistance réelle Compute UAV -> Mesh/Pixel SRV !
+	storeToGuestVA := func(vaLo, vaHi, v0, v1, v2, v3 dxil.V, mask uint8) {
+		// PagePoolBuf n'est en état D3D12_RESOURCE_STATE_UNORDERED_ACCESS que pendant les passes Compute (StageCS).
+		if stg != dxil.StageCS {
+			return
+		}
+		pt := getPageTable()
+		l1Idx := m.Bin(b, dxil.BinOr,
+			m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAnd, vaHi, m.I32(0xFF)), m.I32(4)),
+			m.Bin(b, dxil.BinLShr, vaLo, m.I32(28)))
+		blk := sh.RawBufferLoadI32(b, pt, m.Bin(b, dxil.BinShl, l1Idx, m.I32(2)), 1)[0]
+		l2Idx := m.Bin(b, dxil.BinOr,
+			m.Bin(b, dxil.BinShl, blk, m.I32(12)),
+			m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, vaLo, m.I32(16)), m.I32(0xFFF)))
+		l2Off := m.Bin(b, dxil.BinAdd, m.I32(16384), m.Bin(b, dxil.BinShl, l2Idx, m.I32(3)))
+		entry := sh.RawBufferLoadI32(b, pt, l2Off, 3)
+		bufOff := m.Bin(b, dxil.BinSub, vaLo, entry[1])
+		// srvSlot ∈ [950000, 958192) -> uavSlot = srvSlot + 20000 (970000..978191), sinon DefaultNullUAVSlot (979000)
+		inRange := m.Bin(b, dxil.BinAnd,
+			m.Cmp(b, dxil.PredUGEI, entry[0], m.I32(950000)),
+			m.Cmp(b, dxil.PredULTI, entry[0], m.I32(958192)))
+		uavSlot := m.Select(b, inRange, m.Bin(b, dxil.BinAdd, entry[0], m.I32(20000)), m.I32(979000))
+		bufH := sh.CreateHandleFromHeap(b, uavSlot, false, true, 11|0x1000, 0)
+		sh.RawBufferStoreI32(b, bufH, bufOff, v0, v1, v2, v3, mask)
+	}
 
 	// Pré-scan des SGPRs UserData (s[userBase..userBase+15]) réellement lus en entrée avant toute écriture.
 	// Sur RDNA2/Xbox Series : VS/PS/CS utilisent s0..s15, Mesh/GS fusionnés réservent s0..s7 (système) et mettent UserData en s8..s23 !
@@ -1010,8 +1036,6 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				case 0x14, 0x15: // s_setreg_b32 / s_setreg_imm32_b32
 					ok = true
 				}
-			} else {
-				ok = true
 			}
 
 		case EncSOP2:
@@ -1778,9 +1802,15 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				} else if op == 0x1F {
 					n = 4
 				}
-				h := sh.CreateHandleFromHeap(b, heapIdx, false, nonUni, 11|0x1000, 0)
 				mask := uint8((1 << n) - 1)
-				sh.RawBufferStoreI32(b, h, offVal, vReg[vdata], vReg[(vdata+1)&0xFF], vReg[(vdata+2)&0xFF], vReg[(vdata+3)&0xFF], mask)
+				if baseS := srsrc * 4; baseS+1 < 106 && !sDescValid[baseS] {
+					hiRaw := m.Bin(b, dxil.BinAnd, sReg[baseS+1], m.I32(0xFFFF))
+					vaLo, vaHi := addVA(sReg[baseS], hiRaw, offVal)
+					storeToGuestVA(vaLo, vaHi, vReg[vdata], vReg[(vdata+1)&0xFF], vReg[(vdata+2)&0xFF], vReg[(vdata+3)&0xFF], mask)
+				} else {
+					h := sh.CreateHandleFromHeap(b, heapIdx, false, nonUni, 11|0x1000, 0)
+					sh.RawBufferStoreI32(b, h, offVal, vReg[vdata], vReg[(vdata+1)&0xFF], vReg[(vdata+2)&0xFF], vReg[(vdata+3)&0xFF], mask)
+				}
 				ok = true
 			} else {
 				n := uint32(1)
@@ -2111,6 +2141,15 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				}
 				ok = true
 			} else {
+				// global_store_dword* / flat_store_dword* -> écrit dans le PagePoolBuf VRAM DEFAULT persistant !
+				var vaLo, vaHi dxil.V
+				if saddr < 106 && saddr+1 < 106 {
+					delta := m.Bin(b, dxil.BinAdd, vReg[vaddr], m.I32(immOff))
+					vaLo, vaHi = addVA(sReg[saddr], sReg[saddr+1], delta)
+				} else {
+					vaLo, vaHi = addVA(vReg[vaddr], vReg[(vaddr+1)&0xFF], m.I32(immOff))
+				}
+				storeToGuestVA(vaLo, vaHi, vReg[vdata], vReg[(vdata+1)&0xFF], vReg[(vdata+2)&0xFF], vReg[(vdata+3)&0xFF], uint8((1<<n)-1))
 				ok = true
 			}
 

@@ -24,6 +24,10 @@ var (
 	procCreateDXGIFactory2 = modDXGIHost.NewProc("CreateDXGIFactory2")
 	procCreateEventW       = modK32Host.NewProc("CreateEventW")
 	procWaitForSingleObj   = modK32Host.NewProc("WaitForSingleObject")
+	procVirtualAllocHost   = modK32Host.NewProc("VirtualAlloc")
+
+	clearDSVTrampOnce sync.Once
+	clearDSVTrampPtr  uintptr
 
 	// IID_ID3D12Debug = {344488b7-6846-474b-b989-f027448245e0}
 	guidID3D12Debug = [16]byte{
@@ -112,7 +116,10 @@ type HostD3D12 struct {
 	RTVStride          uintptr
 	DSVHeap            uintptr
 	DSVCPU             uintptr
+	DSVStride          uintptr
+	NextDSVSlot        uint32
 	DepthTex           uintptr
+	DSVCache           map[uint64]*hostDSVEntry
 	BackBuffers        [2]uintptr
 	CmdAlloc           uintptr
 	CmdList            uintptr
@@ -143,6 +150,11 @@ type HostD3D12 struct {
 	ComputeRootSig     uintptr
 	ComputeUAVBuf      uintptr
 	ComputeUAVGPU      uint64
+	CmdSigDispatch     uintptr
+	CmdSigDispatchMesh uintptr
+	IndirectScratchBuf uintptr
+	IndirectScratchGPU uint64
+	IndirectClampPSO   uintptr
 	SRVHeap            uintptr
 	SRVCPUStart        uintptr
 	SRVGPUStart        uintptr
@@ -167,6 +179,9 @@ type HostD3D12 struct {
 	PagePoolPtr        uintptr
 	PagePoolGPU        uint64
 	PagePoolOff        uint64
+	PagePoolState      uint32
+	PageStageBuf       uintptr
+	PageStagePtr       uintptr
 	PageNextBlk        uint32
 	PageNextView       uint32
 	PageFrame          uint64
@@ -411,8 +426,8 @@ func (h *HostD3D12) initPresentPipeline() {
 		_ = comCall(h.Device, 20, bb, 0, h.RTVStart+i*h.RTVStride)
 	}
 
-	// 1b. Heap DSV + Texture Depth/Stencil D32_FLOAT (Reverse-Z par défaut pour RAGE 9)
-	dsvHeapDesc := d3d12DescriptorHeapDesc{Type: 3 /* DSV */, NumDescriptors: 1}
+	// 1b. Heap DSV (64 slots pour supporter des DSV par dimension exacte) + Texture Depth/Stencil D32_FLOAT (Reverse-Z RAGE 9)
+	dsvHeapDesc := d3d12DescriptorHeapDesc{Type: 3 /* DSV */, NumDescriptors: 64}
 	if int32(comCall(h.Device, 14, uintptr(unsafe.Pointer(&dsvHeapDesc)), uintptr(unsafe.Pointer(&guidID3D12DescriptorHeap[0])), uintptr(unsafe.Pointer(&h.DSVHeap)))) >= 0 && h.DSVHeap != 0 {
 		var dsvStart uintptr
 		retDSV := comCall(h.DSVHeap, 9, uintptr(unsafe.Pointer(&dsvStart)))
@@ -420,6 +435,9 @@ func (h *HostD3D12) initPresentPipeline() {
 			dsvStart = retDSV
 		}
 		h.DSVCPU = dsvStart
+		h.DSVStride = comCall(h.Device, 15, 3 /* DSV */)
+		h.NextDSVSlot = 1
+		h.DSVCache = make(map[uint64]*hostDSVEntry)
 		defHeap := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
 		depthDesc := d3d12ResourceDesc{
 			Dimension:        3, // TEXTURE2D
@@ -506,8 +524,12 @@ func (h *HostD3D12) initPresentPipeline() {
 	if os.Getenv("ASTRAL_SCREENSHOT") == "1" || os.Getenv("ASTRAL_3D_SCREENSHOT") == "1" {
 		rbHeap := d3d12HeapProperties{Type: 3 /* READBACK */, CreationNodeMask: 1, VisibleNodeMask: 1}
 		rbPitch16 := (h.Width*8 + 255) &^ 255
+		rbSize := uint64(rbPitch16) * uint64(h.Height)
+		if os.Getenv("ASTRAL_3D_SCREENSHOT") == "1" && rbSize < (64<<20) {
+			rbSize = 64 << 20 // Couvre les RTs offscreen 2560x1440 / 3840x2160 FP16
+		}
 		rbDesc := bufDesc
-		rbDesc.Width = uint64(rbPitch16) * uint64(h.Height)
+		rbDesc.Width = rbSize
 		var rbBuf uintptr
 		if int32(comCall(h.Device, 27,
 			uintptr(unsafe.Pointer(&rbHeap)), 0,
@@ -711,7 +733,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			drawBBRes := bb
 			var finalRT *hostRTEntry
 			if h.BlitHDRToBBPSO != 0 && len(draws) > 0 {
-				if frt := h.ensureHostRT(finalRTVA); frt != nil && frt.res != 0 {
+				if frt := h.ensureHostRT(finalRTVA, h.Width, h.Height); frt != nil && frt.res != 0 {
 					if frt.state != 0x4 {
 						brF := d3d12ResourceBarrier{Resource: frt.res, Subresource: 0xFFFFFFFF, StateBefore: frt.state, StateAfter: 0x4 /* RENDER_TARGET */}
 						_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brF)))
@@ -757,6 +779,11 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						rt.state = 0x8
 					}
 				}
+				if h.PagePoolBuf != 0 && h.PagePoolState != 0x8 {
+					brP := d3d12ResourceBarrier{Resource: h.PagePoolBuf, Subresource: 0xFFFFFFFF, StateBefore: h.PagePoolState, StateAfter: 0x8 /* UNORDERED_ACCESS */}
+					_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brP)))
+					h.PagePoolState = 0x8
+				}
 				for idxCS, cs := range dispatches {
 					if cs.HostPSO == 0 || cs.X == 0 || cs.Y == 0 || cs.Z == 0 {
 						continue
@@ -789,6 +816,13 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 					_ = comCall(h.CmdList, 14, uintptr(gx), uintptr(gy), uintptr(gz)) // Dispatch
 				}
+				if h.PagePoolBuf != 0 && h.PagePoolState == 0x8 {
+					uavP := d3d12ResourceBarrier{Type: 2 /* UAV */, Resource: h.PagePoolBuf}
+					brP := d3d12ResourceBarrier{Resource: h.PagePoolBuf, Subresource: 0xFFFFFFFF, StateBefore: 0x8, StateAfter: 0xC0 /* ALL_SHADER_RESOURCE */}
+					bars := [2]d3d12ResourceBarrier{uavP, brP}
+					_ = comCall(h.CmdList, 26, 2, uintptr(unsafe.Pointer(&bars[0])))
+					h.PagePoolState = 0xC0
+				}
 			}
 
 			// Rejeu matériel des appels DrawInstanced sur le GPU Windows hôte
@@ -796,8 +830,17 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			skipHostPresent := false
 			yuvRenderedThisFrame := false
 			if len(draws) > 0 && h.ReplayRootSig != 0 && h.ReplayPSO != 0 {
+				if h.DSVCPU != 0 {
+					h.clearDSV(h.DSVCPU, 0.0) // Reverse-Z clear début de trame
+				}
+				for _, de := range h.DSVCache {
+					if de != nil && de.dsvCPU != 0 {
+						h.clearDSV(de.dsvCPU, 0.0)
+					}
+				}
 				vp := d3d12Viewport{Width: float32(h.Width), Height: float32(h.Height), MinDepth: 0, MaxDepth: 1}
 				sc := d3d12Rect{Right: int32(h.Width), Bottom: int32(h.Height)}
+				curVPW, curVPH := h.Width, h.Height
 				_ = comCall(h.CmdList, 46, 1, uintptr(unsafe.Pointer(&drawRTV)), 0, 0) // OMSetRenderTargets
 				_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vp)))            // RSSetViewports
 				_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&sc)))            // RSSetScissorRects
@@ -891,7 +934,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				const maxCBSlots = uint64(8192) // 128 MiB / 16 KiB -> 0 collision sur 2500+ draws/dispatches
 				for idxPass, d := range draws {
 					if d.IsCompute {
-						if d.HostPSO != 0 && h.ComputeRootSig != 0 && d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
+						if d.HostPSO != 0 && h.ComputeRootSig != 0 && ((d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0) || d.IndirectArgVA != 0) {
 							if !csRootBound {
 								_ = comCall(h.CmdList, 29, h.ComputeRootSig) // SetComputeRootSignature
 								_ = comCall(h.CmdList, 41, 1, uintptr(h.ComputeUAVGPU))
@@ -920,6 +963,11 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 										}
 									}
 								}
+								if h.PagePoolBuf != 0 && h.PagePoolState != 0x8 {
+									brP := d3d12ResourceBarrier{Resource: h.PagePoolBuf, Subresource: 0xFFFFFFFF, StateBefore: h.PagePoolState, StateAfter: 0x8 /* UNORDERED_ACCESS */}
+									_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brP)))
+									h.PagePoolState = 0x8
+								}
 								csRootBound = true
 							}
 							if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
@@ -938,18 +986,28 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								copy(ud, d.UserData[:])
 								_ = comCall(h.CmdList, 37, 0, uintptr(h.UploadCBGPU+cbSlot))
 							}
-							_ = comCall(h.CmdList, 25, d.HostPSO)
-							gx, gy, gz := d.MeshX, d.MeshY, d.MeshZ
-							if gx > 1024 {
-								gx = 1024
+							if d.IndirectArgVA != 0 && h.CmdSigDispatch != 0 && h.prepareIndirectArgsFromPagePool(d.IndirectArgVA) {
+								_ = comCall(h.CmdList, 29, h.ComputeRootSig)
+								_ = comCall(h.CmdList, 41, 1, uintptr(h.ComputeUAVGPU))
+								if h.PageTableGPU != 0 {
+									_ = comCall(h.CmdList, 39, 6, uintptr(h.PageTableGPU))
+								}
+								_ = comCall(h.CmdList, 25, d.HostPSO)
+								_ = comCall(h.CmdList, 59, h.CmdSigDispatch, 1, h.IndirectScratchBuf, 0, 0, 0) // ExecuteIndirect(DISPATCH)
+							} else if d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
+								_ = comCall(h.CmdList, 25, d.HostPSO)
+								gx, gy, gz := d.MeshX, d.MeshY, d.MeshZ
+								if gx > 1024 {
+									gx = 1024
+								}
+								if gy > 1024 {
+									gy = 1024
+								}
+								if gz > 64 {
+									gz = 64
+								}
+								_ = comCall(h.CmdList, 14, uintptr(gx), uintptr(gy), uintptr(gz))
 							}
-							if gy > 1024 {
-								gy = 1024
-							}
-							if gz > 64 {
-								gz = 64
-							}
-							_ = comCall(h.CmdList, 14, uintptr(gx), uintptr(gy), uintptr(gz))
 							csDispatchCount++
 							if csDispatchCount&15 == 0 {
 								uavBr := d3d12ResourceBarrier{Type: 2}
@@ -979,15 +1037,25 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							_ = comCall(h.CmdList, 32, 4, h.NullSRVGPU)
 							_ = comCall(h.CmdList, 32, 5, h.NullSRVGPU)
 						}
+						if h.PagePoolBuf != 0 && h.PagePoolState == 0x8 {
+							uavP := d3d12ResourceBarrier{Type: 2 /* UAV */, Resource: h.PagePoolBuf}
+							brP := d3d12ResourceBarrier{Resource: h.PagePoolBuf, Subresource: 0xFFFFFFFF, StateBefore: 0x8, StateAfter: 0xC0 /* ALL_SHADER_RESOURCE */}
+							bars := [2]d3d12ResourceBarrier{uavP, brP}
+							_ = comCall(h.CmdList, 26, 2, uintptr(unsafe.Pointer(&bars[0])))
+							h.PagePoolState = 0xC0
+						}
 						csRootBound = false
 					}
 					if d.IsDepthClear {
+						if dsv := h.ensureHostDSV(d.TargetW, d.TargetH); dsv != 0 {
+							h.clearDSV(dsv, d.ClearDepth)
+						}
 						continue
 					}
 					if d.IsClear {
 						if useOffscreenRT && d.TargetVA != 0 && !isBackbuffer(d.TargetVA) {
 							rtHasDraws[d.TargetVA] = false
-							if rt := h.ensureHostRT(d.TargetVA); rt != nil {
+							if rt := h.ensureHostRT(d.TargetVA, d.TargetW, d.TargetH); rt != nil {
 								if rt.state != 0x4 {
 									if h.NullSRVGPU != 0 {
 										_ = comCall(h.CmdList, 32, 1, h.NullSRVGPU)
@@ -1006,7 +1074,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					if !d.IsMesh && (d.VertexCount == 0 || d.InstanceCount == 0) {
 						continue
 					}
-					if d.IsMesh && (d.MeshX == 0 || d.MeshY == 0 || d.MeshZ == 0) {
+					if d.IsMesh && d.IndirectArgVA == 0 && (d.MeshX == 0 || d.MeshY == 0 || d.MeshZ == 0) {
 						continue
 					}
 					// Ignorer les passes sans RTV ni DSV (sauf passes depth-only avec DSV actif)
@@ -1028,14 +1096,15 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					wantRTVs[0] = drawRTV
 					wantRTVCount := uint32(1)
 					wantTargetVA := uint64(0)
+					wantW, wantH := h.Width, h.Height
 					if useOffscreenRT && !isBackbuffer(d.TargetVA) {
-						prepRT := func(va uint64) uintptr {
+						prepRT := func(va uint64, reqW, reqH uint32) *hostRTEntry {
 							if va == 0 || isBackbuffer(va) {
-								return 0
+								return nil
 							}
-							rt := h.ensureHostRT(va)
+							rt := h.ensureHostRT(va, reqW, reqH)
 							if rt == nil {
-								return 0
+								return nil
 							}
 							if rt.state != 0x4 {
 								if h.NullSRVGPU != 0 {
@@ -1050,15 +1119,16 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								_ = comCall(h.CmdList, 48, rt.rtvCPU, uintptr(unsafe.Pointer(&zeroClr[0])), 0, 0)
 								rt.initClear = true
 							}
-							return rt.rtvCPU
+							return rt
 						}
-						if r0 := prepRT(d.TargetVA); r0 != 0 {
-							wantRTVs[0] = r0
+						if r0 := prepRT(d.TargetVA, d.TargetW, d.TargetH); r0 != nil {
+							wantRTVs[0] = r0.rtvCPU
 							wantTargetVA = d.TargetVA
+							wantW, wantH = r0.width, r0.height
 							if d.NumTargets > 1 {
 								for mi := uint32(1); mi < d.NumTargets && mi < 4; mi++ {
-									if rExtra := prepRT(d.ExtraTargetVAs[mi-1]); rExtra != 0 {
-										wantRTVs[wantRTVCount] = rExtra
+									if rExtra := prepRT(d.ExtraTargetVAs[mi-1], r0.width, r0.height); rExtra != nil && rExtra.width == r0.width && rExtra.height == r0.height {
+										wantRTVs[wantRTVCount] = rExtra.rtvCPU
 										wantRTVCount++
 									}
 								}
@@ -1066,13 +1136,23 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						}
 					}
 					if d.IsDepthOnly && h.DSVCPU != 0 {
-						if curRTVCount != 0 {
-							_ = comCall(h.CmdList, 46, 0, 0, 0, uintptr(unsafe.Pointer(&h.DSVCPU))) // OMSetRenderTargets(0, nil, FALSE, &DSV)
+						dw, dh := d.TargetW, d.TargetH
+						if dw == 0 || dh == 0 {
+							dw, dh = h.Width, h.Height
+						}
+						dsvH := h.ensureHostDSV(dw, dh)
+						if curRTVCount != 0 || curVPW != dw || curVPH != dh {
+							_ = comCall(h.CmdList, 46, 0, 0, 0, uintptr(unsafe.Pointer(&dsvH))) // OMSetRenderTargets(0, nil, FALSE, &DSV)
 							curRTV = 0
 							curRTVCount = 0
 							curTargetVA = 0
+							vpDyn := d3d12Viewport{Width: float32(dw), Height: float32(dh), MinDepth: 0, MaxDepth: 1}
+							scDyn := d3d12Rect{Right: int32(dw), Bottom: int32(dh)}
+							_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vpDyn)))
+							_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&scDyn)))
+							curVPW, curVPH = dw, dh
 						}
-					} else if wantRTVs[0] != curRTV || wantRTVCount != curRTVCount {
+					} else if wantRTVs[0] != curRTV || wantRTVCount != curRTVCount || (d.IsMesh && curTargetVA == 0) {
 						if curTargetVA != 0 && curTargetVA != wantTargetVA &&
 							curTargetVA != d.ExtraTargetVAs[0] && curTargetVA != d.ExtraTargetVAs[1] && curTargetVA != d.ExtraTargetVAs[2] {
 							if prevRT, ok := h.RTCache[curTargetVA]; ok && prevRT != nil && prevRT.res != 0 && prevRT.state == 0x4 {
@@ -1082,13 +1162,24 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							}
 						}
 						var dsvArg uintptr
-						if d.HasDSV && h.DSVCPU != 0 && wantTargetVA != 0 {
-							dsvArg = uintptr(unsafe.Pointer(&h.DSVCPU))
+						var dsvH uintptr
+						if (d.HasDSV || d.IsMesh) && h.DSVCPU != 0 && wantTargetVA != 0 {
+							dsvH = h.ensureHostDSV(wantW, wantH)
+							if dsvH != 0 {
+								dsvArg = uintptr(unsafe.Pointer(&dsvH))
+							}
 						}
 						_ = comCall(h.CmdList, 46, uintptr(wantRTVCount), uintptr(unsafe.Pointer(&wantRTVs[0])), 0, dsvArg) // OMSetRenderTargets
 						curRTV = wantRTVs[0]
 						curRTVCount = wantRTVCount
 						curTargetVA = wantTargetVA
+						if curVPW != wantW || curVPH != wantH {
+							vpDyn := d3d12Viewport{Width: float32(wantW), Height: float32(wantH), MinDepth: 0, MaxDepth: 1}
+							scDyn := d3d12Rect{Right: int32(wantW), Bottom: int32(wantH)}
+							_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vpDyn)))
+							_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&scDyn)))
+							curVPW, curVPH = wantW, wantH
+						}
 					}
 					// 2. Liaison du SRV t0 : priorité au RenderTarget offscreen hôte si SRVGuestVA correspond !
 					if d.SRVGuestVA != 0 && d.SRVGuestVA != curTargetVA {
@@ -1122,7 +1213,11 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									dstRes = drt.res
 									dstRT = drt
 								}
-								if dstRes != 0 && dstRes != srcRT.res {
+								dstW, dstH := h.Width, h.Height
+								if dstRT != nil {
+									dstW, dstH = dstRT.width, dstRT.height
+								}
+								if dstRes != 0 && dstRes != srcRT.res && srcRT.width == dstW && srcRT.height == dstH {
 									if srcRT.state != 0x800 {
 										brSrc := d3d12ResourceBarrier{Resource: srcRT.res, Subresource: 0xFFFFFFFF, StateBefore: srcRT.state, StateAfter: 0x800 /* COPY_SOURCE */}
 										_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brSrc)))
@@ -1309,23 +1404,34 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						_ = comCall(h.CmdList, 38, 2, uintptr(h.UploadCBGPU+psSlot)) // b1 (PS)
 					}
 					if d.IsMesh {
-						if h.CmdList6 != 0 && d.HostPSO != 0 && d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
-							// Exécution matérielle Mesh Shader SM 6.6 : ID3D12GraphicsCommandList6::DispatchMesh (slot 79)
-							mx, my, mz := d.MeshX, d.MeshY, d.MeshZ
-							if mx > 65535 {
-								mx = 65535
-							}
-							if my > 65535 {
-								my = 65535
-							}
-							if mz > 65535 {
-								mz = 65535
-							}
-							_ = comCall(h.CmdList6, 79, uintptr(mx), uintptr(my), uintptr(mz))
-							if curTargetVA != 0 {
-								rtHasDraws[curTargetVA] = true
-							} else {
-								bbDrawnThisFrame = true
+						if h.CmdList6 != 0 && d.HostPSO != 0 {
+							if d.IndirectArgVA != 0 && h.CmdSigDispatchMesh != 0 && h.prepareIndirectArgsFromPagePool(d.IndirectArgVA) {
+								// Exécution GPU-driven ExecuteIndirect(DISPATCH_MESH) lisant le compte réel en VRAM DEFAULT !
+								_ = comCall(h.CmdList, 25, pso) // Restaure le Mesh PSO après ClampCS
+								_ = comCall(h.CmdList, 59, h.CmdSigDispatchMesh, 1, h.IndirectScratchBuf, 0, 0, 0)
+								if curTargetVA != 0 {
+									rtHasDraws[curTargetVA] = true
+								} else {
+									bbDrawnThisFrame = true
+								}
+							} else if d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
+								// Exécution matérielle Mesh Shader SM 6.6 : ID3D12GraphicsCommandList6::DispatchMesh (slot 79)
+								mx, my, mz := d.MeshX, d.MeshY, d.MeshZ
+								if mx > 65535 {
+									mx = 65535
+								}
+								if my > 65535 {
+									my = 65535
+								}
+								if mz > 65535 {
+									mz = 65535
+								}
+								_ = comCall(h.CmdList6, 79, uintptr(mx), uintptr(my), uintptr(mz))
+								if curTargetVA != 0 {
+									rtHasDraws[curTargetVA] = true
+								} else {
+									bbDrawnThisFrame = true
+								}
 							}
 						}
 						continue
@@ -1771,14 +1877,21 @@ func (h *HostD3D12) dumpNonBlackOffscreenRTs() {
 	if h.ReadbackBuf == 0 || h.ReadbackPtr == 0 || h.CmdAlloc == 0 || h.CmdList == 0 {
 		return
 	}
-	w, ht := int(h.Width), int(h.Height)
-	pitch16 := int((h.Width*8 + 255) &^ 255)
-	src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.ReadbackPtr))), pitch16*ht)
+	rbCap := int((h.Width*8+255)&^255) * int(h.Height)
+	if os.Getenv("ASTRAL_3D_SCREENSHOT") == "1" && rbCap < (64<<20) {
+		rbCap = 64 << 20
+	}
 	checked, nonBlackRTs := 0, 0
 	for va, rt := range h.RTCache {
 		if va == 0xFFFFFFFFFFFF0001 || rt == nil || rt.res == 0 || !rt.initClear || checked >= 96 {
 			continue
 		}
+		w, ht := int(rt.width), int(rt.height)
+		pitch16 := int((rt.width*8 + 255) &^ 255)
+		if w == 0 || ht == 0 || pitch16*ht > rbCap {
+			continue
+		}
+		src := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.ReadbackPtr))), pitch16*ht)
 		checked++
 		_ = comCall(h.CmdAlloc, 8)
 		_ = comCall(h.CmdList, 10, h.CmdAlloc, 0)
@@ -1788,7 +1901,7 @@ func (h *HostD3D12) dumpNonBlackOffscreenRTs() {
 			_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br1)))
 		}
 		dstLoc := d3d12TextureCopyLocation{
-			Resource: h.ReadbackBuf, Type: 1, Format: 10 /* R16G16B16A16_FLOAT */, Width: h.Width, Height: h.Height, Depth: 1, RowPitch: uint32(pitch16),
+			Resource: h.ReadbackBuf, Type: 1, Format: 10 /* R16G16B16A16_FLOAT */, Width: rt.width, Height: rt.height, Depth: 1, RowPitch: uint32(pitch16),
 		}
 		srcLoc := d3d12TextureCopyLocation{Resource: rt.res, Type: 0}
 		_ = comCall(h.CmdList, 16, uintptr(unsafe.Pointer(&dstLoc)), 0, 0, 0, uintptr(unsafe.Pointer(&srcLoc)), 0)
@@ -1962,4 +2075,88 @@ func PresentHostFrame(syncInterval uint32, clearColor [4]float32, presentVA uint
 	if h != nil {
 		h.PresentClear(syncInterval, clearColor, presentVA, srcRGBA, srcW, srcH, srcPitch, dispatches, draws...)
 	}
+}
+
+type hostDSVEntry struct {
+	res    uintptr
+	dsvCPU uintptr
+	w, h   uint32
+}
+
+// ensureHostDSV retourne un DepthStencilView D32_FLOAT aux dimensions exactes (w, h)
+// afin que OMSetRenderTargets respecte l'exigence D3D12 d'égalité de dimensions RTV/DSV.
+func (h *HostD3D12) ensureHostDSV(w, ht uint32) uintptr {
+	if h.Device == 0 || h.DSVHeap == 0 || h.DSVCPU == 0 {
+		return 0
+	}
+	if w == 0 || ht == 0 || (w == h.Width && ht == h.Height) || w > 3840 || ht > 2160 {
+		return h.DSVCPU
+	}
+	if h.DSVCache == nil {
+		h.DSVCache = make(map[uint64]*hostDSVEntry)
+	}
+	key := (uint64(w) << 32) | uint64(ht)
+	if e, ok := h.DSVCache[key]; ok && e != nil {
+		return e.dsvCPU
+	}
+	if h.NextDSVSlot >= 64 || h.DSVStride == 0 {
+		return h.DSVCPU
+	}
+	defHeap := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
+	depthDesc := d3d12ResourceDesc{
+		Dimension:        3, // TEXTURE2D
+		Width:            uint64(w),
+		Height:           ht,
+		DepthOrArraySize: 1,
+		MipLevels:        1,
+		Format:           40, // DXGI_FORMAT_D32_FLOAT
+		SampleCount:      1,
+		Layout:           0,   // UNKNOWN
+		Flags:            0x2, // D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+	}
+	type d3d12ClearValueDS struct {
+		Format  uint32
+		Depth   float32
+		Stencil uint8
+		_pad    [11]byte
+	}
+	optClr := d3d12ClearValueDS{Format: 40, Depth: 0.0, Stencil: 0}
+	var res uintptr
+	if int32(comCall(h.Device, 27, uintptr(unsafe.Pointer(&defHeap)), 0, uintptr(unsafe.Pointer(&depthDesc)), 0x10 /* DEPTH_WRITE */, uintptr(unsafe.Pointer(&optClr)), uintptr(unsafe.Pointer(&guidID3D12Resource[0])), uintptr(unsafe.Pointer(&res)))) < 0 || res == 0 {
+		return h.DSVCPU
+	}
+	slot := h.NextDSVSlot
+	h.NextDSVSlot++
+	dsvCPU := h.DSVCPU + uintptr(slot)*h.DSVStride
+	_ = comCall(h.Device, 21, res, 0, dsvCPU) // CreateDepthStencilView
+	h.DSVCache[key] = &hostDSVEntry{res: res, dsvCPU: dsvCPU, w: w, h: ht}
+	return dsvCPU
+}
+
+// clearDSV appelle ID3D12GraphicsCommandList::ClearDepthStencilView (vtable slot 47)
+// en plaçant le float32 Depth dans XMM3 conformément à l'ABI Windows x64, sur la pile système g0.
+func (h *HostD3D12) clearDSV(dsvCPU uintptr, depth float32) {
+	if h.CmdList == 0 || dsvCPU == 0 {
+		return
+	}
+	clearDSVTrampOnce.Do(func() {
+		addr, _, _ := procVirtualAllocHost.Call(0, 4096, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x40 /* PAGE_EXECUTE_READWRITE */)
+		if addr != 0 {
+			// movd xmm3, r9d ; mov rax, [rcx] ; mov rax, [rax + 47*8] ; jmp rax
+			code := [17]byte{
+				0x66, 0x41, 0x0F, 0x6E, 0xD9,
+				0x48, 0x8B, 0x01,
+				0x48, 0x8B, 0x80, 0x78, 0x01, 0x00, 0x00,
+				0xFF, 0xE0,
+			}
+			dst := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&addr))), len(code))
+			copy(dst, code[:])
+			clearDSVTrampPtr = addr
+		}
+	})
+	if clearDSVTrampPtr == 0 {
+		return
+	}
+	// RCX=CmdList, RDX=dsvCPU, R8=1(D3D12_CLEAR_FLAG_DEPTH), R9->XMM3=depth, [RSP+40]=0(Stencil), [RSP+48]=0(NumRects), [RSP+56]=0(pRects)
+	_, _, _ = syscall.SyscallN(clearDSVTrampPtr, h.CmdList, dsvCPU, 1, uintptr(math.Float32bits(depth)), 0, 0, 0)
 }

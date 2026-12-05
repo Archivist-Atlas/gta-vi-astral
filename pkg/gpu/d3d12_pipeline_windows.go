@@ -74,7 +74,10 @@ type HostDrawPass struct {
 	MeshX            uint32
 	MeshY            uint32
 	MeshZ            uint32
+	IndirectArgVA    uint64 // Si != 0, exécute ExecuteIndirect matériel depuis PagePoolBuf VRAM DEFAULT
 	TargetVA         uint64 // Adresse GPU invitée du RenderTarget 0 (0 ou presentVA = backbuffer)
+	TargetW          uint32 // Largeur réelle du RenderTarget 0 invité (0 = h.Width)
+	TargetH          uint32 // Hauteur réelle du RenderTarget 0 invité (0 = h.Height)
 	ExtraTargetVAs   [3]uint64
 	NumTargets       uint32 // Nombre de RTV actifs (1..4 pour MRT G-Buffer)
 	SRVGuestVA       uint64 // Adresse GPU invitée du SRV t0 (pour liaison directe RenderTarget -> SRV)
@@ -482,6 +485,7 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 		PrimitiveTopologyType: 3, // TRIANGLE
 		NumRenderTargets:      numRTVs,
 		RTVFormats:            rtvFmts,
+		DSVFormat:             40, // DXGI_FORMAT_D32_FLOAT (compatible avec OMSetRenderTargets DSV ou NULL si DepthEnable=0)
 		SampleDesc:            d3d12SampleDesc{Count: 1, Quality: 0},
 	}
 	for rtIdx := uint32(1); rtIdx < numRTVs; rtIdx++ {
@@ -490,13 +494,13 @@ func (h *HostD3D12) createGraphicsPSOFromDXBC(vsBC, psBC []byte, inputElems []Ho
 		}
 	}
 	if len(psBC) == 0 {
-		// Passe profondeur / shadow-map sans Pixel Shader (VS seul)
+		// Passe profondeur / shadow-map sans Pixel Shader (VS seul, Reverse-Z RAGE 9)
 		psoDesc.NumRenderTargets = 0
 		psoDesc.RTVFormats = [8]uint32{}
 		psoDesc.DSVFormat = 40 // DXGI_FORMAT_D32_FLOAT
 		psoDesc.DepthStencilState.DepthEnable = 1
 		psoDesc.DepthStencilState.DepthWriteMask = 1
-		psoDesc.DepthStencilState.DepthFunc = 8 // ALWAYS
+		psoDesc.DepthStencilState.DepthFunc = 7 // D3D12_COMPARISON_FUNC_GREATER_EQUAL (Reverse-Z)
 	}
 	if blend != nil {
 		en := int32(0)
@@ -773,12 +777,12 @@ func CreateHostMeshPSOFromDXIL(msBC, psBC []byte, blend *HostBlendState) (uintpt
 		}
 		psSub = d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}
 		rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{10, 10, 10, 10}, Num: 4}
-		dsvSub = subDSVFmt{Typ: 16, Fmt: 0}
-		dsSub = d3d12DepthStencilDesc{DepthEnable: 0, DepthWriteMask: 0, DepthFunc: 8}
+		dsvSub = subDSVFmt{Typ: 16, Fmt: 40} // D32_FLOAT (Reverse-Z)
+		dsSub = d3d12DepthStencilDesc{DepthEnable: 1, DepthWriteMask: 1, DepthFunc: 7 /* GREATER_EQUAL */}
 	} else {
 		rtvSub = subRTVs{Typ: 15, Num: 0}
-		dsvSub = subDSVFmt{Typ: 16, Fmt: 40} // D32_FLOAT
-		dsSub = d3d12DepthStencilDesc{DepthEnable: 1, DepthWriteMask: 1, DepthFunc: 8}
+		dsvSub = subDSVFmt{Typ: 16, Fmt: 40} // D32_FLOAT (Reverse-Z)
+		dsSub = d3d12DepthStencilDesc{DepthEnable: 1, DepthWriteMask: 1, DepthFunc: 7 /* GREATER_EQUAL */}
 	}
 	stream := meshPSOStream{
 		RS:  subRS{Typ: 0, RS: h.ReplayRootSig},
@@ -1073,6 +1077,7 @@ float4 PSMain(VSOut i) : SV_Target {
 	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(128 << 20)
 	h.UploadTex, h.UploadTexPtr, _ = h.createUploadBuffer(32 << 20)
 	h.initComputePipeline()
+	h.initIndirectPipeline()
 	slog.Info("Host D3D12 Replay PSO matériel compilé (VS+PS+CS DXBC, RootCBV b0 + SRV t0x64 + UAV u0 + VB/IB)",
 		"rootSig", fmt.Sprintf("0x%X", rootSig), "pso", fmt.Sprintf("0x%X", pso))
 }
@@ -1314,7 +1319,7 @@ func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 
 // ensureHostRT crée (ou retrouve) une Texture2D hôte utilisable à la fois comme RenderTarget (RTV)
 // et comme ShaderResourceView (SRV t0) pour les passes intermédiaires offscreen -> composite.
-func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
+func (h *HostD3D12) ensureHostRT(guestVA uint64, reqW, reqH uint32) *hostRTEntry {
 	if guestVA == 0 || h.Device == 0 || h.RTVHeap == 0 || h.SRVHeap == 0 || h.Width == 0 || h.Height == 0 {
 		return nil
 	}
@@ -1324,11 +1329,15 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
 	if h.NextRTVSlot >= 256 || h.NextSRVSlot >= TotalSRVHeapSlots {
 		return nil
 	}
+	w, ht := reqW, reqH
+	if w < 64 || ht < 64 || w > 3840 || ht > 2160 {
+		w, ht = h.Width, h.Height
+	}
 	heapProps := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
 	texDesc := d3d12ResourceDesc{
 		Dimension:        3, // TEXTURE2D
-		Width:            uint64(h.Width),
-		Height:           h.Height,
+		Width:            uint64(w),
+		Height:           ht,
 		DepthOrArraySize: 1,
 		MipLevels:        1,
 		Format:           10, // DXGI_FORMAT_R16G16B16A16_FLOAT (HDR + G-Buffers signés + précision linéaire)
@@ -1368,12 +1377,12 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64) *hostRTEntry {
 		res:    res,
 		rtvCPU: rtvCPU,
 		srvGPU: srvGPU,
-		width:  h.Width,
-		height: h.Height,
+		width:  w,
+		height: ht,
 		state:  0x4, // RENDER_TARGET
 	}
 	h.RTCache[guestVA] = e
-	slog.Info("Host D3D12 RenderTarget offscreen créé (RTV+SRV)", "guestVA", fmt.Sprintf("0x%X", guestVA), "w", h.Width, "h", h.Height, "rtvSlot", rtvSlot, "srvSlot", srvSlot)
+	slog.Info("Host D3D12 RenderTarget offscreen créé (RTV+SRV)", "guestVA", fmt.Sprintf("0x%X", guestVA), "w", w, "h", ht, "rtvSlot", rtvSlot, "srvSlot", srvSlot)
 	return e
 }
 
