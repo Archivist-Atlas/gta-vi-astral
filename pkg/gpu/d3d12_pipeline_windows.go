@@ -57,6 +57,7 @@ type HostDrawPass struct {
 	ClearColor       [4]float32
 	ClearDepth       float32
 	HasDSV           bool
+	DSVGuestVA       uint64 // Adresse GPU invitée du DepthStencilView (pour SRV R32_FLOAT en Deferred Lighting)
 	Indexed          bool
 	Topology         uint32 // 4=TRIANGLELIST, 5=TRIANGLESTRIP, 17/32=Xbox RECTLIST
 	VertexCount      uint32 // VertexCountPerInstance ou IndexCountPerInstance

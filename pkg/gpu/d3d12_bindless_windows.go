@@ -316,6 +316,9 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		if rt, ok := h.RTCache[guestVA]; ok && rt != nil && rt.res != 0 {
 			res = rt.res
 			fmtID = 10 // DXGI_FORMAT_R16G16B16A16_FLOAT
+		} else if de, ok := h.DepthByVA[guestVA]; ok && de != nil && de.res != 0 {
+			res = de.res
+			fmtID = 41 // DXGI_FORMAT_R32_FLOAT (vue SRV sur DepthTex R32_TYPELESS pour Deferred Lighting!)
 		} else if tx, ok := h.TexCache[guestVA]; ok && tx != nil && tx.res != 0 {
 			res = tx.res
 			fmtID = tx.format

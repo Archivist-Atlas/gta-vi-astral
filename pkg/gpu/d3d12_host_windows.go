@@ -119,7 +119,9 @@ type HostD3D12 struct {
 	DSVStride          uintptr
 	NextDSVSlot        uint32
 	DepthTex           uintptr
+	DefaultDSV         *hostDSVEntry
 	DSVCache           map[uint64]*hostDSVEntry
+	DepthByVA          map[uint64]*hostDSVEntry
 	BackBuffers        [2]uintptr
 	CmdAlloc           uintptr
 	CmdList            uintptr
@@ -440,6 +442,7 @@ func (h *HostD3D12) initPresentPipeline() {
 		h.DSVStride = comCall(h.Device, 15, 3 /* DSV */)
 		h.NextDSVSlot = 1
 		h.DSVCache = make(map[uint64]*hostDSVEntry)
+		h.DepthByVA = make(map[uint64]*hostDSVEntry)
 		defHeap := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
 		depthDesc := d3d12ResourceDesc{
 			Dimension:        3, // TEXTURE2D
@@ -447,7 +450,7 @@ func (h *HostD3D12) initPresentPipeline() {
 			Height:           h.Height,
 			DepthOrArraySize: 1,
 			MipLevels:        1,
-			Format:           40, // DXGI_FORMAT_D32_FLOAT
+			Format:           39, // DXGI_FORMAT_R32_TYPELESS (DSV=D32_FLOAT + SRV=R32_FLOAT pour Deferred Lighting!)
 			SampleCount:      1,
 			Layout:           0,   // UNKNOWN
 			Flags:            0x2, // D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
@@ -458,11 +461,19 @@ func (h *HostD3D12) initPresentPipeline() {
 			Stencil uint8
 			_pad    [11]byte
 		}
+		type d3d12DSVDesc struct {
+			Format        uint32
+			ViewDimension uint32 // 3 = D3D12_DSV_DIMENSION_TEXTURE2D
+			Flags         uint32
+			MipSlice      uint32
+		}
 		optClr := d3d12ClearValueDS{Format: 40, Depth: 0.0, Stencil: 0}
 		if int32(comCall(h.Device, 27, uintptr(unsafe.Pointer(&defHeap)), 0, uintptr(unsafe.Pointer(&depthDesc)), 0x10 /* DEPTH_WRITE */, uintptr(unsafe.Pointer(&optClr)), uintptr(unsafe.Pointer(&guidID3D12Resource[0])), uintptr(unsafe.Pointer(&h.DepthTex)))) >= 0 && h.DepthTex != 0 {
+			dsvDesc := d3d12DSVDesc{Format: 40 /* D32_FLOAT */, ViewDimension: 3 /* TEXTURE2D */}
 			// ID3D12Device::CreateDepthStencilView (slot 21)
-			_ = comCall(h.Device, 21, h.DepthTex, 0, h.DSVCPU)
-			slog.Info("Host D3D12 DepthStencilView D32_FLOAT initialisé", "w", h.Width, "h", h.Height)
+			_ = comCall(h.Device, 21, h.DepthTex, uintptr(unsafe.Pointer(&dsvDesc)), h.DSVCPU)
+			h.DefaultDSV = &hostDSVEntry{res: h.DepthTex, dsvCPU: h.DSVCPU, w: h.Width, h: h.Height, state: 0x10}
+			slog.Info("Host D3D12 DepthStencilView R32_TYPELESS (D32_FLOAT+R32_FLOAT SRV) initialisé", "w", h.Width, "h", h.Height)
 		}
 	}
 
@@ -832,11 +843,21 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			skipHostPresent := false
 			yuvRenderedThisFrame := false
 			if len(draws) > 0 && h.ReplayRootSig != 0 && h.ReplayPSO != 0 {
-				if h.DSVCPU != 0 {
-					h.clearDSV(h.DSVCPU, 0.0) // Reverse-Z clear début de trame
+				if h.DefaultDSV != nil && h.DefaultDSV.dsvCPU != 0 {
+					if h.DefaultDSV.state != 0x10 {
+						brD := d3d12ResourceBarrier{Resource: h.DefaultDSV.res, Subresource: 0xFFFFFFFF, StateBefore: h.DefaultDSV.state, StateAfter: 0x10 /* DEPTH_WRITE */}
+						_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brD)))
+						h.DefaultDSV.state = 0x10
+					}
+					h.clearDSV(h.DefaultDSV.dsvCPU, 0.0) // Reverse-Z clear début de trame
 				}
 				for _, de := range h.DSVCache {
 					if de != nil && de.dsvCPU != 0 {
+						if de.state != 0x10 {
+							brD := d3d12ResourceBarrier{Resource: de.res, Subresource: 0xFFFFFFFF, StateBefore: de.state, StateAfter: 0x10 /* DEPTH_WRITE */}
+							_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brD)))
+							de.state = 0x10
+						}
 						h.clearDSV(de.dsvCPU, 0.0)
 					}
 				}
@@ -970,6 +991,13 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brP)))
 									h.PagePoolState = 0x8
 								}
+								for _, de := range h.DepthByVA {
+									if de != nil && de.res != 0 && de.state == 0x10 {
+										brD := d3d12ResourceBarrier{Resource: de.res, Subresource: 0xFFFFFFFF, StateBefore: 0x10 /* DEPTH_WRITE */, StateAfter: 0xE0 /* DEPTH_READ|ALL_SHADER_RESOURCE */}
+										_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brD)))
+										de.state = 0xE0
+									}
+								}
 								csRootBound = true
 							}
 							if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
@@ -1046,11 +1074,21 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							_ = comCall(h.CmdList, 26, 2, uintptr(unsafe.Pointer(&bars[0])))
 							h.PagePoolState = 0xC0
 						}
+						for _, de := range h.DepthByVA {
+							if de != nil && de.res != 0 && de.state == 0xE0 {
+								brD := d3d12ResourceBarrier{Resource: de.res, Subresource: 0xFFFFFFFF, StateBefore: 0xE0, StateAfter: 0x10 /* DEPTH_WRITE */}
+								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brD)))
+								de.state = 0x10
+							}
+						}
 						csRootBound = false
 					}
 					if d.IsDepthClear {
-						if dsv := h.ensureHostDSV(d.TargetW, d.TargetH); dsv != 0 {
-							h.clearDSV(dsv, d.ClearDepth)
+						if de := h.ensureHostDSVEntry(d.TargetW, d.TargetH); de != nil && de.dsvCPU != 0 {
+							if d.DSVGuestVA != 0 && h.DepthByVA != nil {
+								h.DepthByVA[d.DSVGuestVA] = de
+							}
+							h.clearDSV(de.dsvCPU, d.ClearDepth)
 						}
 						continue
 					}
@@ -1142,7 +1180,14 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						if dw == 0 || dh == 0 {
 							dw, dh = h.Width, h.Height
 						}
-						dsvH := h.ensureHostDSV(dw, dh)
+						de := h.ensureHostDSVEntry(dw, dh)
+						var dsvH uintptr
+						if de != nil {
+							dsvH = de.dsvCPU
+							if d.DSVGuestVA != 0 && h.DepthByVA != nil {
+								h.DepthByVA[d.DSVGuestVA] = de
+							}
+						}
 						if curRTVCount != 0 || curVPW != dw || curVPH != dh {
 							_ = comCall(h.CmdList, 46, 0, 0, 0, uintptr(unsafe.Pointer(&dsvH))) // OMSetRenderTargets(0, nil, FALSE, &DSV)
 							curRTV = 0
@@ -1166,9 +1211,12 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						var dsvArg uintptr
 						var dsvH uintptr
 						if (d.HasDSV || d.IsMesh) && h.DSVCPU != 0 && wantTargetVA != 0 {
-							dsvH = h.ensureHostDSV(wantW, wantH)
-							if dsvH != 0 {
+							if de := h.ensureHostDSVEntry(wantW, wantH); de != nil && de.dsvCPU != 0 {
+								dsvH = de.dsvCPU
 								dsvArg = uintptr(unsafe.Pointer(&dsvH))
+								if d.DSVGuestVA != 0 && h.DepthByVA != nil {
+									h.DepthByVA[d.DSVGuestVA] = de
+								}
 							}
 						}
 						_ = comCall(h.CmdList, 46, uintptr(wantRTVCount), uintptr(unsafe.Pointer(&wantRTVs[0])), 0, dsvArg) // OMSetRenderTargets
@@ -2118,26 +2166,27 @@ type hostDSVEntry struct {
 	res    uintptr
 	dsvCPU uintptr
 	w, h   uint32
+	state  uint32
 }
 
-// ensureHostDSV retourne un DepthStencilView D32_FLOAT aux dimensions exactes (w, h)
-// afin que OMSetRenderTargets respecte l'exigence D3D12 d'égalité de dimensions RTV/DSV.
-func (h *HostD3D12) ensureHostDSV(w, ht uint32) uintptr {
+// ensureHostDSVEntry retourne une entrée DepthStencilView R32_TYPELESS (DSV=D32_FLOAT, SRV=R32_FLOAT)
+// aux dimensions exactes (w, h) afin que OMSetRenderTargets et Deferred Lighting partagent la même profondeur.
+func (h *HostD3D12) ensureHostDSVEntry(w, ht uint32) *hostDSVEntry {
 	if h.Device == 0 || h.DSVHeap == 0 || h.DSVCPU == 0 {
-		return 0
+		return nil
 	}
 	if w == 0 || ht == 0 || (w == h.Width && ht == h.Height) || w > 3840 || ht > 2160 {
-		return h.DSVCPU
+		return h.DefaultDSV
 	}
 	if h.DSVCache == nil {
 		h.DSVCache = make(map[uint64]*hostDSVEntry)
 	}
 	key := (uint64(w) << 32) | uint64(ht)
 	if e, ok := h.DSVCache[key]; ok && e != nil {
-		return e.dsvCPU
+		return e
 	}
 	if h.NextDSVSlot >= 64 || h.DSVStride == 0 {
-		return h.DSVCPU
+		return h.DefaultDSV
 	}
 	defHeap := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
 	depthDesc := d3d12ResourceDesc{
@@ -2146,7 +2195,7 @@ func (h *HostD3D12) ensureHostDSV(w, ht uint32) uintptr {
 		Height:           ht,
 		DepthOrArraySize: 1,
 		MipLevels:        1,
-		Format:           40, // DXGI_FORMAT_D32_FLOAT
+		Format:           39, // DXGI_FORMAT_R32_TYPELESS (DSV=D32_FLOAT + SRV=R32_FLOAT)
 		SampleCount:      1,
 		Layout:           0,   // UNKNOWN
 		Flags:            0x2, // D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
@@ -2157,17 +2206,25 @@ func (h *HostD3D12) ensureHostDSV(w, ht uint32) uintptr {
 		Stencil uint8
 		_pad    [11]byte
 	}
+	type d3d12DSVDesc struct {
+		Format        uint32
+		ViewDimension uint32
+		Flags         uint32
+		MipSlice      uint32
+	}
 	optClr := d3d12ClearValueDS{Format: 40, Depth: 0.0, Stencil: 0}
 	var res uintptr
 	if int32(comCall(h.Device, 27, uintptr(unsafe.Pointer(&defHeap)), 0, uintptr(unsafe.Pointer(&depthDesc)), 0x10 /* DEPTH_WRITE */, uintptr(unsafe.Pointer(&optClr)), uintptr(unsafe.Pointer(&guidID3D12Resource[0])), uintptr(unsafe.Pointer(&res)))) < 0 || res == 0 {
-		return h.DSVCPU
+		return h.DefaultDSV
 	}
 	slot := h.NextDSVSlot
 	h.NextDSVSlot++
 	dsvCPU := h.DSVCPU + uintptr(slot)*h.DSVStride
-	_ = comCall(h.Device, 21, res, 0, dsvCPU) // CreateDepthStencilView
-	h.DSVCache[key] = &hostDSVEntry{res: res, dsvCPU: dsvCPU, w: w, h: ht}
-	return dsvCPU
+	dsvDesc := d3d12DSVDesc{Format: 40 /* D32_FLOAT */, ViewDimension: 3 /* TEXTURE2D */}
+	_ = comCall(h.Device, 21, res, uintptr(unsafe.Pointer(&dsvDesc)), dsvCPU) // CreateDepthStencilView
+	e := &hostDSVEntry{res: res, dsvCPU: dsvCPU, w: w, h: ht, state: 0x10}
+	h.DSVCache[key] = e
+	return e
 }
 
 // clearDSV appelle ID3D12GraphicsCommandList::ClearDepthStencilView (vtable slot 47)

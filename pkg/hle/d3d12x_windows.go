@@ -160,6 +160,7 @@ type cmdListState struct {
 	rtvH        uint32
 	extraRTVVAs [3]uint64
 	hasDSV      bool
+	dsvVA       uint64
 	rootVA      uintptr
 	rootSize    uint32
 	csRootVA    uintptr
@@ -1258,6 +1259,7 @@ func newD3D12XDevice() uintptr {
 			_ = psoWhy
 			pass := gpu.HostDrawPass{
 				HasDSV:         ls.hasDSV,
+				DSVGuestVA:     ls.dsvVA,
 				IsDepthOnly:    ls.rtvCount == 0 && ls.rtvVA == 0 && ls.gfxGuestPSO != nil && !ls.gfxGuestPSO.hasPS,
 				Indexed:        indexed,
 				Topology:       ls.topology,
@@ -2454,23 +2456,47 @@ func newD3D12XDevice() uintptr {
 				}
 			}
 			ls := st.getListStateLocked(this)
+			var dsvVA uint64
+			if hasDSV {
+				dsvH := *(*uintptr)(osPtr(dsvPtr))
+				if dsvH >= 0x10000 && dsvH < 0x800000000000 && isGuestReadable(dsvH, 16) && *(*uint32)(osPtr(dsvH)) == 0x44535631 {
+					if dres := *(*uintptr)(osPtr(dsvH + 8)); dres != 0 {
+						dsvVA = st.resGPUAddrs[dres]
+					}
+				}
+			}
 			ls.rtvCount = nr
 			ls.rtvVA = vas[0]
 			ls.rtvW = w0
 			ls.rtvH = h0
 			ls.extraRTVVAs = [3]uint64{vas[1], vas[2], vas[3]}
 			ls.hasDSV = hasDSV
+			ls.dsvVA = dsvVA
 			st.mu.Unlock()
 			return 0
 		}
 		st.mu.Lock()
 		ls := st.getListStateLocked(this)
+		var dsvVA uint64
+		var dsvW, dsvH uint32
+		if hasDSV {
+			dh := *(*uintptr)(osPtr(dsvPtr))
+			if dh >= 0x10000 && dh < 0x800000000000 && isGuestReadable(dh, 16) && *(*uint32)(osPtr(dh)) == 0x44535631 {
+				if dres := *(*uintptr)(osPtr(dh + 8)); dres != 0 {
+					dsvVA = st.resGPUAddrs[dres]
+					if dd, ok := st.resDescs[dres]; ok {
+						dsvW, dsvH = uint32(dd.Width), dd.Height
+					}
+				}
+			}
+		}
 		ls.rtvCount = nr
 		ls.rtvVA = 0
-		ls.rtvW = 0
-		ls.rtvH = 0
+		ls.rtvW = dsvW
+		ls.rtvH = dsvH
 		ls.extraRTVVAs = [3]uint64{}
 		ls.hasDSV = hasDSV
+		ls.dsvVA = dsvVA
 		st.mu.Unlock()
 		return 0
 	})
@@ -2478,13 +2504,24 @@ func newD3D12XDevice() uintptr {
 		listSlotHits[51].Add(1)
 		st.mu.Lock()
 		ls := st.getListStateLocked(this)
+		dsvVA := ls.dsvVA
+		dw, dh := ls.rtvW, ls.rtvH
+		if dsvHandle >= 0x10000 && dsvHandle < 0x800000000000 && isGuestReadable(dsvHandle, 16) && *(*uint32)(osPtr(dsvHandle)) == 0x44535631 {
+			if dres := *(*uintptr)(osPtr(dsvHandle + 8)); dres != 0 {
+				dsvVA = st.resGPUAddrs[dres]
+				if dd, ok := st.resDescs[dres]; ok {
+					dw, dh = uint32(dd.Width), dd.Height
+				}
+			}
+		}
 		if len(st.listDraws[this]) < 4096 {
 			// RAGE 9 utilise Reverse-Z (ClearDepth = 0.0)
 			st.listDraws[this] = append(st.listDraws[this], gpu.HostDrawPass{
 				IsDepthClear: true,
 				ClearDepth:   0.0,
-				TargetW:      ls.rtvW,
-				TargetH:      ls.rtvH,
+				DSVGuestVA:   dsvVA,
+				TargetW:      dw,
+				TargetH:      dh,
 			})
 		}
 		st.mu.Unlock()
@@ -2849,6 +2886,7 @@ func newD3D12XDevice() uintptr {
 						MeshZ:          gz,
 						IndirectArgVA:  argAddr,
 						HasDSV:         ls.hasDSV,
+				DSVGuestVA:     ls.dsvVA,
 						HostPSO:        ls.hostMeshPSO,
 						IsDXIL:         true,
 						TargetVA:       ls.rtvVA,
@@ -3007,6 +3045,7 @@ func newD3D12XDevice() uintptr {
 					MeshY:          gy,
 					MeshZ:          gz,
 					HasDSV:         ls.hasDSV,
+				DSVGuestVA:     ls.dsvVA,
 					HostPSO:        ls.hostMeshPSO,
 					IsDXIL:         true,
 					TargetVA:       ls.rtvVA,
