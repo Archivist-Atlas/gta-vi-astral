@@ -1247,6 +1247,13 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 										_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brSrc)))
 										srcRT.state = 0xC0
 									}
+									if curVPW != dstW || curVPH != dstH {
+										vpB := d3d12Viewport{Width: float32(dstW), Height: float32(dstH), MinDepth: 0, MaxDepth: 1}
+										scB := d3d12Rect{Right: int32(dstW), Bottom: int32(dstH)}
+										_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vpB)))
+										_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&scB)))
+										curVPW, curVPH = dstW, dstH
+									}
 									_ = comCall(h.CmdList, 20, 4) // TRIANGLELIST
 									_ = comCall(h.CmdList, 25, h.BlitHDRToHDRPSO)
 									_ = comCall(h.CmdList, 32, 1, srcRT.srvGPU)
@@ -1369,8 +1376,14 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						skipHostPresent = false
 						if curTargetVA != 0 {
 							_ = comCall(h.CmdList, 46, 1, uintptr(unsafe.Pointer(&drawRTV)), 0, 0)
+							_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vp)))
+							_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&sc)))
 							_ = comCall(h.CmdList, 12, 3, 1, 0, 0)
 							_ = comCall(h.CmdList, 46, 1, uintptr(unsafe.Pointer(&curRTV)), 0, 0)
+							vpRestore := d3d12Viewport{Width: float32(curVPW), Height: float32(curVPH), MinDepth: 0, MaxDepth: 1}
+							scRestore := d3d12Rect{Right: int32(curVPW), Bottom: int32(curVPH)}
+							_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vpRestore)))
+							_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&scRestore)))
 						}
 						continue
 					}
