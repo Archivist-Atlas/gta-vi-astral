@@ -1069,6 +1069,19 @@ float4 PSMain(VSOut i) : SV_Target {
 			if int32(hrB) >= 0 && blitPSO != 0 {
 				h.BlitHDRToBBPSO = blitPSO
 			}
+			// Variante R16G16B16A16_FLOAT -> R16G16B16A16_FLOAT pour les composites offscreen cross-résolution (ex: 3840x2160 -> 1280x720)
+			bDesc.RTVFormats = [8]uint32{10}
+			bDesc.DSVFormat = 40
+			var blitHDRPSO uintptr
+			psoCreateMu.Lock()
+			hrBH := comCall(h.Device, 10, uintptr(unsafe.Pointer(&bDesc)), uintptr(unsafe.Pointer(&guidID3D12PipelineState[0])), uintptr(unsafe.Pointer(&blitHDRPSO)))
+			psoCreateMu.Unlock()
+			runtime.KeepAlive(vsB)
+			runtime.KeepAlive(psB)
+			runtime.KeepAlive(&bDesc)
+			if int32(hrBH) >= 0 && blitHDRPSO != 0 {
+				h.BlitHDRToHDRPSO = blitHDRPSO
+			}
 		}
 	}
 	// Buffers dynamiques persistants UPLOAD pour VB (32 MiB), IB (16 MiB), CB (16 MiB = 1024x16 KiB) et Staging Texture (32 MiB)

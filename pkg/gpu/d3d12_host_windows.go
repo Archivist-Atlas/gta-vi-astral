@@ -146,6 +146,7 @@ type HostD3D12 struct {
 	ReplayPSO          uintptr
 	YUVPSO             uintptr
 	BlitHDRToBBPSO     uintptr
+	BlitHDRToHDRPSO    uintptr
 	GammaCompositePSO  uintptr
 	ComputeRootSig     uintptr
 	ComputeUAVBuf      uintptr
@@ -1232,6 +1233,25 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brDst2)))
 									if dstRT != nil {
 										dstRT.state = 0x4
+										if rtHasDraws[d.SRVGuestVA] {
+											rtHasDraws[curTargetVA] = true
+										}
+									} else {
+										bbDrawnThisFrame = true
+									}
+									continue
+								} else if dstRes != 0 && dstRes != srcRT.res && h.BlitHDRToHDRPSO != 0 {
+									// Blit bilinéaire cross-résolution (ex: UI Scaleform 3840x2160 -> finalRT 1280x720)
+									if srcRT.state != 0xC0 {
+										brSrc := d3d12ResourceBarrier{Resource: srcRT.res, Subresource: 0xFFFFFFFF, StateBefore: srcRT.state, StateAfter: 0xC0 /* ALL_SHADER_RESOURCE */}
+										_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brSrc)))
+										srcRT.state = 0xC0
+									}
+									_ = comCall(h.CmdList, 20, 4) // TRIANGLELIST
+									_ = comCall(h.CmdList, 25, h.BlitHDRToHDRPSO)
+									_ = comCall(h.CmdList, 32, 1, srcRT.srvGPU)
+									_ = comCall(h.CmdList, 12, 3, 1, 0, 0)
+									if dstRT != nil {
 										if rtHasDraws[d.SRVGuestVA] {
 											rtHasDraws[curTargetVA] = true
 										}
