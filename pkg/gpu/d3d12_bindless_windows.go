@@ -479,21 +479,26 @@ type d3d12Tex2DUAVDesc struct {
 				}
 			}
 
-		case 0x55415631: // "UAV1" -> Texture2D UAV si RT offscreen connu (ou dim==3), Buffer SRV RAW si va invité lisible, sinon ComputeUAVBuf
+		case 0x55415631: // "UAV1" -> Texture2D UAV si RT offscreen connu ou dim==3 (avec vraies dims w[2]x w[3]), Buffer SRV RAW si dim==1, sinon ComputeUAVBuf
 			va := q[3]
 			dim := w[1]
-			if dim == 3 && va >= 0x10000 && h.RTCache[va] == nil && len(h.RTCache) < 200 {
-				_ = h.ensureHostRT(va, 0, 0)
+			tw, th := w[2], w[3]
+			if (dim == 3 || h.RTCache[va] != nil) && va >= 0x10000 {
+				if h.RTCache[va] == nil && len(h.RTCache) < 800 {
+					_ = h.ensureHostRT(va, tw, th)
+				}
+				if writeTex2DUAV(slot, va) {
+					h.BindlessHashes[slot] = hash
+					mirroredUAV++
+					dirtyCount++
+					break
+				}
 			}
 			if dim == 1 && va >= 0x10000 && writeRawBufferSRV(slot, va, 65536) {
 				// Sur Xbox/RDNA2, un Buffer UAV (V#) est lu directement par s_buffer_load / buffer_load dans les Mesh Shaders
 				// (ex: Table 1 + 0x80). En D3D12 PC, exposer ses vraies données invitées en SRV RAW permet aux Mesh Shaders de le lire !
 				h.BindlessHashes[slot] = hash
 				mirroredBuf++
-				dirtyCount++
-			} else if writeTex2DUAV(slot, va) {
-				h.BindlessHashes[slot] = hash
-				mirroredUAV++
 				dirtyCount++
 			} else if writeRawUAV(slot) {
 				if va == 0 {

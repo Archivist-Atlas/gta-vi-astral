@@ -1326,7 +1326,7 @@ func (h *HostD3D12) ensureHostRT(guestVA uint64, reqW, reqH uint32) *hostRTEntry
 	if e, ok := h.RTCache[guestVA]; ok {
 		return e
 	}
-	if h.NextRTVSlot >= 256 || h.NextSRVSlot >= TotalSRVHeapSlots {
+	if h.NextRTVSlot >= 1024 || h.NextSRVSlot >= TotalSRVHeapSlots {
 		return nil
 	}
 	w, ht := reqW, reqH

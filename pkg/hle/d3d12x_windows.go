@@ -4237,15 +4237,31 @@ func newD3D12XDevice() uintptr {
 		slog.Debug("D3D12DeviceX!CreateUAV", "res", fmt.Sprintf("0x%X", res), "handle", fmt.Sprintf("0x%X", handle))
 		if handle >= 0x10000 {
 			var va uint64
+			var dim uint32 = 1
+			var w, ht uint32
 			if res != 0 {
 				st.mu.Lock()
 				va = st.resGPUAddrs[res]
+				if d, ok := st.resDescs[res]; ok {
+					if d.Dimension != 0 {
+						dim = d.Dimension
+					}
+					w, ht = uint32(d.Width), d.Height
+				}
 				st.mu.Unlock()
 			}
+			// Si le UAV desc précise ViewDimension == TEXTURE2D (4) ou TEXTURE2DARRAY (5), forcer dim=3
+			if descPtr >= 0x10000 && isGuestReadable(descPtr, 8) {
+				vdim := *(*uint32)(osPtr(descPtr + 4))
+				if vdim == 4 || vdim == 5 {
+					dim = 3
+				}
+			}
 			*(*uint32)(osPtr(handle + 0)) = 0x55415631 // "UAV1"
-			*(*uint32)(osPtr(handle + 4)) = 1
-			*(*uintptr)(osPtr(handle + 8)) = res
-			*(*uintptr)(osPtr(handle + 16)) = counter
+			*(*uint32)(osPtr(handle + 4)) = dim
+			*(*uint32)(osPtr(handle + 8)) = w
+			*(*uint32)(osPtr(handle + 12)) = ht
+			*(*uintptr)(osPtr(handle + 16)) = res
 			*(*uint64)(osPtr(handle + 24)) = va
 		}
 		return 0
@@ -4365,7 +4381,8 @@ func newD3D12XDevice() uintptr {
 			}
 			*(*uint32)(osPtr(handle + 0)) = 0x55415631 // "UAV1"
 			*(*uint32)(osPtr(handle + 4)) = d.Dimension
-			*(*uintptr)(osPtr(handle + 8)) = 0
+			*(*uint32)(osPtr(handle + 8)) = uint32(d.Width)
+			*(*uint32)(osPtr(handle + 12)) = d.Height
 			*(*uintptr)(osPtr(handle + 16)) = 0
 			*(*uint64)(osPtr(handle + 24)) = va
 			if n <= 6 {
