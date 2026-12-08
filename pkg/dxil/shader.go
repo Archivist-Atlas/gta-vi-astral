@@ -412,6 +412,26 @@ func (s *Shader) WaveReadLaneFirst(b int, val V) V {
 	return s.Op(b, "waveReadLaneFirst.i32", AttrReadNone, s.T.I32, 118, val)
 }
 
+// WaveGetLaneIndex retourne l'index de la lane courante dans la wave (op=111).
+func (s *Shader) WaveGetLaneIndex(b int) V {
+	s.Flags |= FlagWaveOps
+	return s.Op(b, "waveGetLaneIndex", AttrReadOnly, s.T.I32, 111)
+}
+
+// WaveReadLaneAt lit `val` depuis la lane `lane` de la wave (op=117).
+func (s *Shader) WaveReadLaneAt(b int, val, lane V) V {
+	s.Flags |= FlagWaveOps
+	return s.Op(b, "waveReadLaneAt.i32", AttrNoUnwind, s.T.I32, 117, val, lane)
+}
+
+// WaveActiveBallot retourne les 32 premiers bits du masque des lanes actives où `cond` est vrai (op=116).
+func (s *Shader) WaveActiveBallot(b int, cond V) V {
+	s.Flags |= FlagWaveOps
+	fourT := s.M.NamedStruct("dx.types.fouri32", []Ty{s.T.I32, s.T.I32, s.T.I32, s.T.I32})
+	ret := s.Op(b, "waveActiveBallot", AttrNoUnwind, fourT, 116, cond)
+	return s.M.Extract(b, ret, 0)
+}
+
 // SetMeshOutputCounts déclare le nombre de sommets et primitives d'un Mesh Shader (op=168).
 func (s *Shader) SetMeshOutputCounts(b int, numVerts, numPrims V) {
 	s.Op(b, "setMeshOutputCounts", AttrNoUnwind, s.T.Void, 168, numVerts, numPrims)

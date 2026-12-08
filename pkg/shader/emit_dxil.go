@@ -507,8 +507,14 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			if rp.RootSlot >= 8 {
 				continue
 			}
-			for d := uint32(0); d < rp.UserSGPRs && d < 2 && dstSGPR+d < 106; d++ {
-				sReg[dstSGPR+d] = readCB(userDataCBOffset + (uint32(rp.RootSlot)*2+d)*4)
+			for d := uint32(0); d < rp.UserSGPRs && d < 8 && dstSGPR+d < 106; d++ {
+				var udIdx uint32
+				if d < 2 {
+					udIdx = uint32(rp.RootSlot)*2 + d
+				} else {
+					udIdx = 16 + uint32(rp.RootSlot)*6 + (d - 2)
+				}
+				sReg[dstSGPR+d] = readCB(userDataCBOffset + udIdx*4)
 				loadedAny = true
 			}
 		}
@@ -1108,9 +1114,21 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					sReg[sdst] = sh.Op(b, "unary.i32", dxil.AttrReadNone, sh.T.I32, 30, aI)
 				}
 				ok = true
-			case 0x0D: // s_bcnt1_i32_b32 -> Countbits (op=31)
+			case 0x0D, 0x0E: // s_bcnt0_i32_b32 / s_bcnt0_i32_b64 -> Countbits(~a)
 				if sdst < 106 {
-					sReg[sdst] = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 31, aI)
+					sReg[sdst] = sh.UnaryBitsI32(b, 31, m.Bin(b, dxil.BinXor, aI, allOnes))
+					scc = m.Cmp(b, dxil.PredNE, sReg[sdst], zeroI32)
+				}
+				ok = true
+			case 0x0F, 0x10: // s_bcnt1_i32_b32 / s_bcnt1_i32_b64 -> WaveActiveCountBits / Countbits (op=31)
+				if sdst < 106 {
+					if stg == dxil.StageCS && ssrc0 == 126 {
+						sReg[sdst] = sh.UnaryBitsI32(b, 31, sh.WaveActiveBallot(b, execMask))
+					} else if stg == dxil.StageCS && ssrc0 == 106 {
+						sReg[sdst] = sh.UnaryBitsI32(b, 31, sh.WaveActiveBallot(b, vcc))
+					} else {
+						sReg[sdst] = sh.UnaryBitsI32(b, 31, aI)
+					}
 					scc = m.Cmp(b, dxil.PredNE, sReg[sdst], zeroI32)
 				}
 				ok = true
@@ -1124,7 +1142,17 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					sReg[sdst] = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 33, aI)
 				}
 				ok = true
-			case 0x1A: // s_abs_i32
+			case 0x19: // s_sext_i32_i8
+				if sdst < 106 {
+					sReg[sdst] = m.Bin(b, dxil.BinAShr, m.Bin(b, dxil.BinShl, aI, m.I32(24)), m.I32(24))
+				}
+				ok = true
+			case 0x1A: // s_sext_i32_i16
+				if sdst < 106 {
+					sReg[sdst] = m.Bin(b, dxil.BinAShr, m.Bin(b, dxil.BinShl, aI, m.I32(16)), m.I32(16))
+				}
+				ok = true
+			case 0x34: // s_abs_i32 (GFX10 = 0x34)
 				if sdst < 106 {
 					neg := m.Bin(b, dxil.BinSub, zeroI32, aI)
 					sReg[sdst] = m.Select(b, m.Cmp(b, dxil.PredSLT, aI, zeroI32), neg, aI)
@@ -1622,20 +1650,56 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				vcc = m.Cmp(b, dxil.PredULTI, sum, aI)
 				writeV(vdst, sum)
 				ok = true
-			case op == 0x311 || op == 0x365 || op == 0x389: // v_mbcnt_lo_u32_b32 (GFX10 = 0x365, calcul d'index de lane dans la wave)
-				lane := zeroI32
-				if stg == dxil.StageCS || stg == dxil.StageMS {
-					lane = m.Bin(b, dxil.BinAnd, sh.ThreadIDInGroup(b, 0), m.I32(63))
+			case op == 0x360: // v_writelane_b32 (écrit aI dans la lane bI de vdst)
+				if stg == dxil.StageCS {
+					lane := sh.WaveGetLaneIndex(b)
+					writeV(vdst, m.Select(b, m.Cmp(b, dxil.PredEQ, lane, m.Bin(b, dxil.BinAnd, bI, m.I32(63))), aI, vReg[vdst]))
+				} else {
+					writeV(vdst, aI)
 				}
-				loCnt := m.Select(b, m.Cmp(b, dxil.PredULTI, lane, m.I32(32)), lane, m.I32(32))
+				ok = true
+			case op == 0x361: // v_readlane_b32 (lit aI depuis la lane bI dans SGPR vdst)
+				if vdst < 106 {
+					if stg == dxil.StageCS {
+						sReg[vdst] = sh.WaveReadLaneAt(b, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(63)))
+					} else {
+						sReg[vdst] = aI
+					}
+				}
+				ok = true
+			case op == 0x311 || op == 0x365 || op == 0x389: // v_mbcnt_lo_u32_b32 (GFX10 = 0x365 : countbits(a & ((1<<lane)-1)) + b)
+				lane := zeroI32
+				if stg == dxil.StageCS {
+					lane = sh.WaveGetLaneIndex(b)
+				} else if stg == dxil.StageMS {
+					laneMask := uint32(31)
+					if prog.Wave64 {
+						laneMask = 63
+					}
+					lane = m.Bin(b, dxil.BinAnd, sh.ThreadIDInGroup(b, 0), m.I32(laneMask))
+				}
+				loMask := m.Select(b, m.Cmp(b, dxil.PredULTI, lane, m.I32(32)),
+					m.Bin(b, dxil.BinSub, m.Bin(b, dxil.BinShl, oneI32, m.Bin(b, dxil.BinAnd, lane, m.I32(31))), oneI32),
+					allOnes)
+				loCnt := sh.UnaryBitsI32(b, 31, m.Bin(b, dxil.BinAnd, aI, loMask))
 				writeV(vdst, m.Bin(b, dxil.BinAdd, loCnt, bI))
 				ok = true
 			case op == 0x312 || op == 0x366 || op == 0x38A: // v_mbcnt_hi_u32_b32 (GFX10 = 0x366)
 				lane := zeroI32
-				if stg == dxil.StageCS || stg == dxil.StageMS {
-					lane = m.Bin(b, dxil.BinAnd, sh.ThreadIDInGroup(b, 0), m.I32(63))
+				if stg == dxil.StageCS {
+					lane = sh.WaveGetLaneIndex(b)
+				} else if stg == dxil.StageMS {
+					laneMask := uint32(31)
+					if prog.Wave64 {
+						laneMask = 63
+					}
+					lane = m.Bin(b, dxil.BinAnd, sh.ThreadIDInGroup(b, 0), m.I32(laneMask))
 				}
-				hiCnt := m.Select(b, m.Cmp(b, dxil.PredUGEI, lane, m.I32(32)), m.Bin(b, dxil.BinSub, lane, m.I32(32)), zeroI32)
+				hiShift := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinSub, lane, m.I32(32)), m.I32(31))
+				hiMask := m.Select(b, m.Cmp(b, dxil.PredUGEI, lane, m.I32(32)),
+					m.Bin(b, dxil.BinSub, m.Bin(b, dxil.BinShl, oneI32, hiShift), oneI32),
+					zeroI32)
+				hiCnt := sh.UnaryBitsI32(b, 31, m.Bin(b, dxil.BinAnd, aI, hiMask))
 				writeV(vdst, m.Bin(b, dxil.BinAdd, hiCnt, bI))
 				ok = true
 			case op == 0x310: // v_sub_co_u32
@@ -2473,9 +2537,13 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				if !execStaticTrue {
 					culled = m.Bin(b, dxil.BinOr, culled, m.Bin(b, dxil.BinXor, execMask, trueB))
 				}
-				i0 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, packed, m.I32(127)))
-				i1 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(10)), m.I32(127)))
-				i2 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(20)), m.I32(127)))
+				idxMask := uint32(127)
+				if sh.Mesh != nil && sh.Mesh.MaxVertices > 128 {
+					idxMask = 255
+				}
+				i0 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, packed, m.I32(idxMask)))
+				i1 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(10)), m.I32(idxMask)))
+				i2 := m.Select(b, culled, zeroI32, m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, packed, m.I32(20)), m.I32(idxMask)))
 				sh.EmitIndices(b, meshTid, i0, i1, i2)
 			case target < 4: // mrt0..3
 				compr := ((ins.Word0 >> 10) & 1) != 0

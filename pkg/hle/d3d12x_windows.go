@@ -167,8 +167,8 @@ type cmdListState struct {
 	csRootSize  uint32
 	gfxRootSig  uintptr
 	csRootSig   uintptr
-	gfxUserData [16]uint32
-	csUserData  [16]uint32
+	gfxUserData [64]uint32
+	csUserData  [64]uint32
 	cbSlot      uint32
 	psCBSlot    uint32
 	psSRVSlots  [4]uint32
@@ -2244,7 +2244,7 @@ func newD3D12XDevice() uintptr {
 			ls := st.getListStateLocked(this)
 			// Propage l'offset en octets dans le heap bindless vers UserData[rootIdx] pour les shaders DXIL SM 6.6
 			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
-			if udOff < 16 {
+			if udOff < 64 {
 				tblCount := uint32(16)
 				if rootIdx == 0 {
 					tblCount = 256 // Table 0 globale (offsets jusqu'à +0x1460 = slot 163+)
@@ -2313,7 +2313,7 @@ func newD3D12XDevice() uintptr {
 				ls.cbvSlots[rootIdx].size = 4096
 			}
 			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
-			if udOff+1 < 16 {
+			if udOff+1 < 64 {
 				ls.gfxUserData[udOff] = uint32(gpuVA)
 				ls.gfxUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
 			}
@@ -2334,7 +2334,7 @@ func newD3D12XDevice() uintptr {
 				ls.rootVA = gpuVA
 			}
 			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
-			if udOff+1 < 16 {
+			if udOff+1 < 64 {
 				ls.gfxUserData[udOff] = uint32(gpuVA)
 				ls.gfxUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
 			}
@@ -2607,8 +2607,16 @@ func newD3D12XDevice() uintptr {
 		listSlotHits[38].Add(1)
 		st.mu.Lock()
 		ls := st.getListStateLocked(this)
-		idx := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx)) + uint32(dstOff)
-		if idx < 16 {
+		off := uint32(dstOff)
+		var idx uint32
+		if off < 2 {
+			idx = uint32(rootIdx)*2 + off
+		} else if off < 8 && uint32(rootIdx) < 8 {
+			idx = 16 + uint32(rootIdx)*6 + (off - 2)
+		} else {
+			idx = 64
+		}
+		if idx < 64 {
 			ls.gfxUserData[idx] = uint32(srcData)
 		}
 		st.mu.Unlock()
@@ -2621,9 +2629,19 @@ func newD3D12XDevice() uintptr {
 			vals := unsafe.Slice((*uint32)(osPtr(srcPtr)), cnt)
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
-			base := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx)) + uint32(dstOff)
-			for i := uint32(0); i < cnt && base+i < 16; i++ {
-				ls.gfxUserData[base+i] = vals[i]
+			for i := uint32(0); i < cnt; i++ {
+				off := uint32(dstOff) + i
+				var idx uint32
+				if off < 2 {
+					idx = uint32(rootIdx)*2 + off
+				} else if off < 8 && uint32(rootIdx) < 8 {
+					idx = 16 + uint32(rootIdx)*6 + (off - 2)
+				} else {
+					continue
+				}
+				if idx < 64 {
+					ls.gfxUserData[idx] = vals[i]
+				}
 			}
 			st.mu.Unlock()
 		}
@@ -2633,8 +2651,16 @@ func newD3D12XDevice() uintptr {
 		listSlotHits[37].Add(1)
 		st.mu.Lock()
 		ls := st.getListStateLocked(this)
-		idx := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx)) + uint32(dstOff)
-		if idx < 16 {
+		off := uint32(dstOff)
+		var idx uint32
+		if off < 2 {
+			idx = uint32(rootIdx)*2 + off
+		} else if off < 8 && uint32(rootIdx) < 8 {
+			idx = 16 + uint32(rootIdx)*6 + (off - 2)
+		} else {
+			idx = 64
+		}
+		if idx < 64 {
 			ls.csUserData[idx] = uint32(srcData)
 		}
 		st.mu.Unlock()
@@ -2647,9 +2673,19 @@ func newD3D12XDevice() uintptr {
 			vals := unsafe.Slice((*uint32)(osPtr(srcPtr)), cnt)
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
-			base := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx)) + uint32(dstOff)
-			for i := uint32(0); i < cnt && base+i < 16; i++ {
-				ls.csUserData[base+i] = vals[i]
+			for i := uint32(0); i < cnt; i++ {
+				off := uint32(dstOff) + i
+				var idx uint32
+				if off < 2 {
+					idx = uint32(rootIdx)*2 + off
+				} else if off < 8 && uint32(rootIdx) < 8 {
+					idx = 16 + uint32(rootIdx)*6 + (off - 2)
+				} else {
+					continue
+				}
+				if idx < 64 {
+					ls.csUserData[idx] = vals[i]
+				}
 			}
 			st.mu.Unlock()
 		}
@@ -2661,7 +2697,7 @@ func newD3D12XDevice() uintptr {
 			st.mu.Lock()
 			ls := st.getListStateLocked(this)
 			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
-			if udOff < 16 {
+			if udOff < 64 {
 				tblCount := uint32(16)
 				if rootIdx == 0 {
 					tblCount = 256
@@ -2692,7 +2728,7 @@ func newD3D12XDevice() uintptr {
 			ls.csRootVA = gpuVA
 			ls.csRootSize = 4096
 			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
-			if udOff+1 < 16 {
+			if udOff+1 < 64 {
 				ls.csUserData[udOff] = uint32(gpuVA)
 				ls.csUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
 			}
@@ -2711,7 +2747,7 @@ func newD3D12XDevice() uintptr {
 				ls.csRootSize = 4096
 			}
 			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
-			if udOff+1 < 16 {
+			if udOff+1 < 64 {
 				ls.csUserData[udOff] = uint32(gpuVA)
 				ls.csUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
 			}
@@ -4523,8 +4559,8 @@ func newD3D12XDevice() uintptr {
 }
 
 func (st *d3d12xState) rootParamOffLocked(rootSig uintptr, rootIdx uint32) uint32 {
-	// Emplacements fixes de 2 dwords par RootSlot (slot 0..7 -> UserData[0..15]),
-	// exactement alignés avec EmitDXIL (rp.RootSlot*2 + d) dans pkg/shader/emit_dxil.go !
+	// Emplacements fixes de 2 dwords par RootSlot dans UserData[0..15] (d = 0..1),
+	// + extension sans collision dans UserData[16..63] pour les Root32BitConstants d = 2..7 !
 	return rootIdx * 2
 }
 

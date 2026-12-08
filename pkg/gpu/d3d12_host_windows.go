@@ -808,7 +808,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 					if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
 						cbSlot := uint64((idxCS+480)%512) * 16384
-						dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 16<<20)[cbSlot : cbSlot+16384]
+						dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 384<<20)[cbSlot : cbSlot+16384]
 						clear(dstCB)
 						if len(cs.CBData) > 0 {
 							cpN := len(cs.CBData)
@@ -817,7 +817,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							}
 							copy(dstCB[:cpN], cs.CBData[:cpN])
 						}
-						ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 16)
+						ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 64)
 						copy(ud, cs.UserData[:])
 						_ = comCall(h.CmdList, 37, 0, uintptr(h.UploadCBGPU+cbSlot)) // SetComputeRootConstantBufferView(param=0, b0)
 					}
@@ -959,7 +959,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				csRootBound := false
 				csDispatchCount := 0
 				cbAllocSlot := uint64(0)
-				const maxCBSlots = uint64(8192) // 128 MiB / 16 KiB -> 0 collision sur 2500+ draws/dispatches
+				const maxCBSlots = uint64(24576) // 384 MiB / 16 KiB -> 0 collision même sur 12000+ draws/dispatches !
 				for idxPass, d := range draws {
 					if d.IsCompute {
 						if d.HostPSO != 0 && h.ComputeRootSig != 0 && ((d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0) || d.IndirectArgVA != 0) {
@@ -1009,7 +1009,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
 								cbSlot := (cbAllocSlot % maxCBSlots) * 16384
 								cbAllocSlot++
-								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 128<<20)[cbSlot : cbSlot+16384]
+								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 384<<20)[cbSlot : cbSlot+16384]
 								clear(dstCB)
 								if len(d.CBData) > 0 {
 									cpN := len(d.CBData)
@@ -1018,7 +1018,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									}
 									copy(dstCB[:cpN], d.CBData[:cpN])
 								}
-								ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 16)
+								ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 64)
 								copy(ud, d.UserData[:])
 								curCSCBGPU = h.UploadCBGPU + cbSlot
 								_ = comCall(h.CmdList, 37, 0, uintptr(curCSCBGPU))
@@ -1433,7 +1433,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							continue
 						}
 						if h.UploadCBPtr != 0 && (len(d.PSCBData) > 0 || len(d.CBData) > 0) {
-							cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 16<<20)
+							cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 384<<20)
 							psSlot := uint64((idxPass*2+1)%1024) * 16384
 							dstPS := cbAll[psSlot : psSlot+16384]
 							clear(dstPS)
@@ -1509,7 +1509,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					_ = comCall(h.CmdList, 25, pso)           // SetPipelineState
 					// Upload Constant Buffers VS (b0, param 0) et PS (b1, param 2) : 16 KiB alignés chacun
 					if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
-						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 128<<20)
+						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 384<<20)
 						vsSlot := (cbAllocSlot % maxCBSlots) * 16384
 						cbAllocSlot++
 						dstVS := cbAll[vsSlot : vsSlot+16384]
@@ -1525,30 +1525,26 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							*(*uint32)(unsafe.Pointer(&dstVS[4])) = d.PassIndex
 							*(*uint32)(unsafe.Pointer(&dstVS[8])) = total
 						}
-						udVS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstVS[16128])), 16)
+						udVS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstVS[16128])), 64)
 						copy(udVS, d.UserData[:])
-						_ = comCall(h.CmdList, 38, 0, uintptr(h.UploadCBGPU+vsSlot)) // b0 (VS)
+						_ = comCall(h.CmdList, 38, 0, uintptr(h.UploadCBGPU+vsSlot)) // b0 (VS/MS)
 
-						psSlot := (cbAllocSlot % maxCBSlots) * 16384
-						cbAllocSlot++
-						dstPS := cbAll[psSlot : psSlot+16384]
-						clear(dstPS)
 						if len(d.PSCBData) > 0 {
+							psSlot := (cbAllocSlot % maxCBSlots) * 16384
+							cbAllocSlot++
+							dstPS := cbAll[psSlot : psSlot+16384]
+							clear(dstPS)
 							cpN := len(d.PSCBData)
 							if cpN > 16128 {
 								cpN = 16128
 							}
 							copy(dstPS[:cpN], d.PSCBData[:cpN])
-						} else if len(d.CBData) > 0 {
-							cpN := len(d.CBData)
-							if cpN > 16128 {
-								cpN = 16128
-							}
-							copy(dstPS[:cpN], d.CBData[:cpN])
+							udPS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstPS[16128])), 64)
+							copy(udPS, d.UserData[:])
+							_ = comCall(h.CmdList, 38, 2, uintptr(h.UploadCBGPU+psSlot)) // b1 (PS)
+						} else {
+							_ = comCall(h.CmdList, 38, 2, uintptr(h.UploadCBGPU+vsSlot)) // b1 (PS = b0, 0 copie !)
 						}
-						udPS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstPS[16128])), 16)
-						copy(udPS, d.UserData[:])
-						_ = comCall(h.CmdList, 38, 2, uintptr(h.UploadCBGPU+psSlot)) // b1 (PS)
 					}
 					if d.IsMesh {
 						if h.CmdList6 != 0 && d.HostPSO != 0 {

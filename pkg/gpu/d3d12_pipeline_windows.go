@@ -90,7 +90,7 @@ type HostDrawPass struct {
 	IBFormat         uint32 // 57 = R16_UINT, 42 = R32_UINT
 	CBData           []byte
 	PSCBData         []byte
-	UserData         [16]uint32
+	UserData         [64]uint32
 	SRVTex           *HostTextureUpload
 	ExtraSRVs        [3]*HostTextureUpload
 	DebugPSOWhy      string
@@ -572,7 +572,7 @@ type HostDispatchPass struct {
 	Z        uint32
 	HostPSO  uintptr
 	CBData   []byte
-	UserData [16]uint32
+	UserData [64]uint32
 }
 
 // CompileComputePSO compile un shader HLSL Compute (cs_5_0) en ID3D12PipelineState matériel sur h.Device.
@@ -1173,7 +1173,7 @@ float4 PSMain(VSOut i) : SV_Target {
 	// Buffers dynamiques persistants UPLOAD pour VB (32 MiB), IB (16 MiB), CB (16 MiB = 1024x16 KiB) et Staging Texture (32 MiB)
 	h.UploadVB, h.UploadVBPtr, h.UploadVBGPU = h.createUploadBuffer(32 << 20)
 	h.UploadIB, h.UploadIBPtr, h.UploadIBGPU = h.createUploadBuffer(16 << 20)
-	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(128 << 20)
+	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(384 << 20)
 	h.UploadTex, h.UploadTexPtr, _ = h.createUploadBuffer(32 << 20)
 	h.initComputePipeline()
 	h.initIndirectPipeline()
