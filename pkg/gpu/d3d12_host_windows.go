@@ -1304,9 +1304,12 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								var dstRT *hostRTEntry
 								if curTargetVA == 0 {
 									if yuvRenderedThisFrame {
-										// Ne pas écraser la trame vidéo 4K YUV déjà dessinée sur le backbuffer
-										// par un RT UI/intermédiaire dans la même trame.
-										continue
+										// Pendant la vidéo 4K YUV, superpose l'overlay UI Scaleform (0x1053E30000 :
+										// logo GTA VI, crédits d'intro, sous-titres) en alpha-blend filtré.
+										if d.SRVGuestVA != 0x1053E30000 || !rtHasDraws[d.SRVGuestVA] || h.BlitHDRToHDRBlendPSO == 0 {
+											continue
+										}
+										bbDrawnThisFrame = true
 									}
 									if bbDrawnThisFrame {
 										// Un rendu 3D a déjà été écrit dans le backbuffer sur cette trame :
@@ -1328,7 +1331,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								if dstRT != nil {
 									dstW, dstH = dstRT.width, dstRT.height
 								}
-								if dstRes != 0 && dstRes != srcRT.res && srcRT.width == dstW && srcRT.height == dstH {
+								needAlphaBlend := dstRT == nil && bbDrawnThisFrame && h.BlitHDRToHDRBlendPSO != 0
+								if !needAlphaBlend && dstRes != 0 && dstRes != srcRT.res && srcRT.width == dstW && srcRT.height == dstH {
 									if srcRT.state != 0x800 {
 										brSrc := d3d12ResourceBarrier{Resource: srcRT.res, Subresource: 0xFFFFFFFF, StateBefore: srcRT.state, StateAfter: 0x800 /* COPY_SOURCE */}
 										_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brSrc)))
