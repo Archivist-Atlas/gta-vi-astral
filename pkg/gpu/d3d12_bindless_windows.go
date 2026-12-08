@@ -14,9 +14,9 @@ const (
 	// TotalSRVHeapSlots utilise la capacité standard D3D12 Tier 2/3 (1 000 000 descripteurs)
 	// pour supporter 1:1 le heap Bindless complet de GTA VI (slots 0..949 999, ex. 338 092 / 643 030).
 	TotalSRVHeapSlots  uint32 = 1000000
-	BindlessMaxSlots   uint32 = 950000
-	DefaultNullSRVSlot uint32 = 960000
-	FirstCacheSRVSlot  uint32 = 960001
+	BindlessMaxSlots   uint32 = 930000
+	DefaultNullSRVSlot uint32 = 970000
+	FirstCacheSRVSlot  uint32 = 970001
 
 	bindlessBufCap uint64 = 512 << 20 // 512 MiB ring buffer UPLOAD persistant pour CBV/Buffer SRV bindless
 )
@@ -400,6 +400,14 @@ type d3d12Tex2DUAVDesc struct {
 	clear(bindlessPendingSet)
 	bindlessTouchMu.Unlock()
 
+	setBindlessUAVVA := func(slot uint32, va uint64) {
+		if h.BindlessUAVVAPtr == 0 || slot >= bindlessUAVVAMaxSlots {
+			return
+		}
+		dst := unsafe.Slice((*uint64)(*(*unsafe.Pointer)(unsafe.Pointer(&h.BindlessUAVVAPtr))), bindlessUAVVAMaxSlots)
+		dst[slot] = va
+	}
+
 	var unkSampleLogged int
 	mirrorDescAt := func(slot uint32, p uintptr) {
 		if slot >= BindlessMaxSlots || p < 0x10000 {
@@ -421,6 +429,7 @@ type d3d12Tex2DUAVDesc struct {
 		}
 		w := unsafe.Slice((*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&p))), 8)
 		magic := w[0]
+		setBindlessUAVVA(slot, 0)
 
 		switch magic {
 		case 0x43425631: // "CBV1" -> ByteAddressBuffer RAW SRV (CBV aligné 16 octets)
@@ -498,8 +507,11 @@ type d3d12Tex2DUAVDesc struct {
 				}
 			}
 			if dim == 1 && va >= 0x10000 && writeRawBufferSRV(slot, va, 65536) {
-				// Sur Xbox/RDNA2, un Buffer UAV (V#) est lu directement par s_buffer_load / buffer_load dans les Mesh Shaders
-				// (ex: Table 1 + 0x80). En D3D12 PC, exposer ses vraies données invitées en SRV RAW permet aux Mesh Shaders de le lire !
+				// Enregistre l'adresse virtuelle 64-bit dans la table latérale BindlessUAVVABuf (slot 979001)
+				// et mappe les pages en priorité dans PagePoolBuf VRAM DEFAULT afin que les Compute Shaders
+				// écrivent/atomiquent réellement en VRAM et que ExecuteIndirect + Mesh Shaders lisent les résultats !
+				setBindlessUAVVA(slot, va)
+				RegisterHostGPUBufferPriority(va, 262144)
 				h.BindlessHashes[slot] = hash
 				mirroredBuf++
 				dirtyCount++
@@ -535,6 +547,10 @@ type d3d12Tex2DUAVDesc struct {
 						}
 					}
 					if writeRawBufferSRV(slot, va, sz) {
+						setBindlessUAVVA(slot, va)
+						if sz <= 262144 {
+							RegisterHostGPUBufferPriority(va, uint64(sz))
+						}
 						mirroredBuf++
 						dirtyCount++
 					}

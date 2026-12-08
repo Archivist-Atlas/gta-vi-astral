@@ -292,6 +292,21 @@ func (s *Shader) RawBufferStoreI32(b int, handle, byteOff V, v0, v1, v2, v3 V, m
 		handle, byteOff, s.M.Undef(s.T.I32), v0, v1, v2, v3, s.M.I8(mask), s.M.I32(4))
 }
 
+// AtomicBinOpI32 exécute une opération atomique 32-bit (0=Add, 1=And, 2=Or, 3=Xor, 4=IMin, 5=IMax, 6=UMin, 7=UMax, 8=Exchange)
+// sur un RWByteAddressBuffer UAV à l'offset octet `byteOff` (op=78). Indispensable pour le GPU-driven culling ExecuteIndirect !
+func (s *Shader) AtomicBinOpI32(b int, handle V, atomicOp uint32, byteOff, val V) V {
+	s.Flags |= FlagRawBuffers
+	u := s.M.Undef(s.T.I32)
+	return s.Op(b, "atomicBinOp.i32", AttrNoUnwind, s.T.I32, 78, handle, s.M.I32(atomicOp), byteOff, u, u, val)
+}
+
+// AtomicCompareExchangeI32 exécute un InterlockedCompareExchange 32-bit sur un RWByteAddressBuffer UAV (op=79).
+func (s *Shader) AtomicCompareExchangeI32(b int, handle, byteOff, cmpVal, newVal V) V {
+	s.Flags |= FlagRawBuffers
+	u := s.M.Undef(s.T.I32)
+	return s.Op(b, "atomicCompareExchange.i32", AttrNoUnwind, s.T.I32, 79, handle, byteOff, u, u, cmpVal, newVal)
+}
+
 // UnaryF32 appelle une intrinsèque unaire float32 (ex. 6=FAbs, 7=Saturate, 12=Cos, 13=Sin, 21=Exp, 23=Log, 24=Sqrt, 25=Rsqrt, 26=Round_ne, 27=Round_ni, 28=Round_pi, 29=Round_z).
 func (s *Shader) UnaryF32(b int, opCode uint32, x V) V {
 	return s.Op(b, "unary.f32", AttrReadNone, s.T.F32, opCode, x)
@@ -417,6 +432,11 @@ func (s *Shader) StoreVertexOutput(b int, sigID uint32, row V, col uint8, val, v
 func (s *Shader) StoreVertexOutputI32(b int, sigID uint32, row V, col uint8, val, vtxIdx V) {
 	s.Op(b, "storeVertexOutput.i32", AttrNoUnwind, s.T.Void, 171,
 		s.M.I32(sigID), row, s.M.I8(col), val, vtxIdx)
+}
+
+// UnaryBitsI32 émet une opération binaire unaire DXIL sur i32 (op=31: Countbits, 32: FirstbitLo, 33: FirstbitHi, 34: FirstbitSHi).
+func (s *Shader) UnaryBitsI32(b int, op uint32, val V) V {
+	return s.Op(b, "unaryBits.i32", AttrReadNone, s.T.I32, op, val)
 }
 
 // LegacyF16ToF32 convertit un demi-flottant IEEE-754 16-bit (dans les 16 bits bas d'un i32) en float32 (op=131).

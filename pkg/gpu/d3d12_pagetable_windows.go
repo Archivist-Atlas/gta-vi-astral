@@ -14,11 +14,13 @@ const (
 	// pour les SRVs RAW 64 KiB de la Table de Pages GPU 2 niveaux (t0, space 2).
 	// PageTableFirstUAVSlot réserve les 8 192 slots jumeaux 970000..978191 (+20000) pour les UAVs RAW
 	// pointant sur le MÊME PagePoolBuf VRAM DEFAULT (persistance Compute UAV -> Mesh/Pixel SRV).
-	PageTableFirstSRVSlot uint32 = 950000
-	PageTableFirstUAVSlot uint32 = 970000
+	PageTableFirstSRVSlot uint32 = 930000
+	PageTableFirstUAVSlot uint32 = 950000
 	PageTableUAVOffset    uint32 = PageTableFirstUAVSlot - PageTableFirstSRVSlot // 20000
-	DefaultNullUAVSlot    uint32 = 979000
-	PageTableMaxViews     uint32 = 8192
+	DefaultNullUAVSlot    uint32 = 990000
+	BindlessUAVVASRVSlot  uint32 = 990001
+	bindlessUAVVAMaxSlots uint32 = 1000000
+	PageTableMaxViews     uint32 = 16384
 
 	pageTablePageSize uint64 = 65536                  // 64 KiB par page (alignement matériel Xbox Series / D3D12)
 	pageTableL1Bytes  uint64 = 4096 * 4               // 16 KiB (4096 régions de 256 MiB = 1 TiB / 40-bit VA)
@@ -158,6 +160,24 @@ func (h *HostD3D12) initPageTable() {
 			Flags:         1, // RAW
 		}
 		_ = comCall(h.Device, 19, h.ComputeUAVBuf, 0, uintptr(unsafe.Pointer(&nullUAV)), h.SRVCPUStart+uintptr(DefaultNullUAVSlot)*h.SRVStride)
+	}
+	// Table latérale BindlessUAVVABuf (1M slots * 8 octets = 8 MiB) au slot SRV 979001 :
+	// associe chaque slot Bindless UAV1 (Buffer) à son adresse virtuelle 64-bit invitée dans PagePoolBuf VRAM DEFAULT,
+	// permettant aux Compute Shaders d'écrire/atomiquer et aux Mesh/Pixel Shaders de lire les mêmes données sans conflit SRV/UAV.
+	uavVABytes := uint64(bindlessUAVVAMaxSlots) * 8
+	h.BindlessUAVVABuf, h.BindlessUAVVAPtr, h.BindlessUAVVAGPU = h.createUploadBuffer(uavVABytes)
+	if h.BindlessUAVVABuf != 0 && h.BindlessUAVVAPtr != 0 {
+		vaSlice := unsafe.Slice((*uint64)(*(*unsafe.Pointer)(unsafe.Pointer(&h.BindlessUAVVAPtr))), bindlessUAVVAMaxSlots)
+		clear(vaSlice)
+		vaSRV := d3d12BufferSRVDesc{
+			Format:                  39,     // R32_TYPELESS
+			ViewDimension:           1,      // BUFFER
+			Shader4ComponentMapping: 0x1688, // DEFAULT
+			FirstElement:            0,
+			NumElements:             bindlessUAVVAMaxSlots * 2,
+			Flags:                   1, // RAW
+		}
+		_ = comCall(h.Device, 18, h.BindlessUAVVABuf, uintptr(unsafe.Pointer(&vaSRV)), h.SRVCPUStart+uintptr(BindlessUAVVASRVSlot)*h.SRVStride)
 	}
 	// Initialise L1 à 0 (pointe vers Bloc 0) et pré-remplit Bloc 0 avec {DefaultNullSRVSlot, 0}
 	// afin que toute lecture sur une adresse non mappée retourne 0 sans jamais provoquer de fault GPU.

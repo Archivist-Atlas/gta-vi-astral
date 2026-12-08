@@ -186,6 +186,9 @@ type HostD3D12 struct {
 	PagePoolGPU        uint64
 	PagePoolOff        uint64
 	PagePoolState      uint32
+	BindlessUAVVABuf   uintptr
+	BindlessUAVVAPtr   uintptr
+	BindlessUAVVAGPU   uint64
 	PageStageBuf       uintptr
 	PageStagePtr       uintptr
 	PageNextBlk        uint32
@@ -1055,8 +1058,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								_ = comCall(h.CmdList, 14, uintptr(gx), uintptr(gy), uintptr(gz))
 							}
 							csDispatchCount++
-							if csDispatchCount&15 == 0 {
-								uavBr := d3d12ResourceBarrier{Type: 2}
+							if h.PagePoolBuf != 0 {
+								uavBr := d3d12ResourceBarrier{Type: 2, Resource: h.PagePoolBuf}
 								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&uavBr)))
 							}
 						}
