@@ -144,34 +144,10 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			sh.Threads = [3]uint32{64, 1, 1}
 		}
 	} else if stg == dxil.StageMS {
-		msThreads := uint32(128)
-		msMaxV := uint32(128)
-		msMaxP := uint32(128)
-		if c != nil {
-			if psvPart, ok := c.Part(FourCCPSV0); ok && len(psvPart.Data) >= 52 {
-				psv := psvPart.Data
-				infoSz := binary.LittleEndian.Uint32(psv[0:4])
-				if infoSz >= 48 && len(psv) >= 4+48 {
-					vp := binary.LittleEndian.Uint32(psv[4+12 : 4+16])
-					mv := vp & 0xFFFF
-					mp := vp >> 16
-					th := binary.LittleEndian.Uint32(psv[4+36 : 4+40])
-					if th >= 32 && th <= 128 {
-						msThreads = th
-					}
-					if mv > 0 && mv <= 256 {
-						msMaxV = mv
-					}
-					if mp > 0 && mp <= 256 {
-						msMaxP = mp
-					}
-				}
-			}
-		}
-		sh.Threads = [3]uint32{msThreads, 1, 1}
+		sh.Threads = [3]uint32{128, 1, 1}
 		sh.Mesh = &dxil.MeshInfo{
-			MaxVertices:   msMaxV,
-			MaxPrimitives: msMaxP,
+			MaxVertices:   128,
+			MaxPrimitives: 128,
 			Topology:      2, // triangle
 		}
 		if len(outSig) > 0 {
@@ -640,13 +616,27 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		vReg[0] = sh.ThreadIDInGroup(b, 0)
 		vReg[1] = sh.ThreadIDInGroup(b, 1)
 		vReg[2] = sh.ThreadIDInGroup(b, 2)
-		meshStride := sh.Threads[0]
-		if sh.Mesh != nil {
-			if sh.Mesh.MaxVertices > meshStride {
-				meshStride = sh.Mesh.MaxVertices
-			}
-			if sh.Mesh.MaxPrimitives > meshStride {
-				meshStride = sh.Mesh.MaxPrimitives
+		meshStride := uint32(128)
+		if c != nil {
+			if psvPart, ok := c.Part(FourCCPSV0); ok && len(psvPart.Data) >= 52 {
+				psv := psvPart.Data
+				infoSz := binary.LittleEndian.Uint32(psv[0:4])
+				if infoSz >= 48 && len(psv) >= 4+48 {
+					vp := binary.LittleEndian.Uint32(psv[4+12 : 4+16])
+					mv := vp & 0xFFFF
+					mp := vp >> 16
+					th := binary.LittleEndian.Uint32(psv[4+36 : 4+40])
+					ms := th
+					if mv > ms {
+						ms = mv
+					}
+					if mp > ms {
+						ms = mp
+					}
+					if ms >= 32 && ms <= 256 {
+						meshStride = ms
+					}
+				}
 			}
 		}
 		vReg[5] = m.Bin(b, dxil.BinMul, sh.GroupID(b, 0), m.I32(meshStride))

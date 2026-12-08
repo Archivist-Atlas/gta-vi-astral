@@ -808,7 +808,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 					if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
 						cbSlot := uint64((idxCS+480)%512) * 16384
-						dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 384<<20)[cbSlot : cbSlot+16384]
+						dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 192<<20)[cbSlot : cbSlot+16384]
 						clear(dstCB)
 						if len(cs.CBData) > 0 {
 							cpN := len(cs.CBData)
@@ -958,8 +958,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				rtHasDraws := make(map[uint64]bool, 32)
 				csRootBound := false
 				csDispatchCount := 0
+				var lastCSPSO uintptr
 				cbAllocSlot := uint64(0)
-				const maxCBSlots = uint64(24576) // 384 MiB / 16 KiB -> 0 collision même sur 12000+ draws/dispatches !
+				const maxCBSlots = uint64(12288) // 192 MiB / 16 KiB -> 0 collision sur 10000+ draws/dispatches !
 				for idxPass, d := range draws {
 					if d.IsCompute {
 						if d.HostPSO != 0 && h.ComputeRootSig != 0 && ((d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0) || d.IndirectArgVA != 0) {
@@ -1009,7 +1010,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
 								cbSlot := (cbAllocSlot % maxCBSlots) * 16384
 								cbAllocSlot++
-								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 384<<20)[cbSlot : cbSlot+16384]
+								dstCB := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 192<<20)[cbSlot : cbSlot+16384]
 								clear(dstCB)
 								if len(d.CBData) > 0 {
 									cpN := len(d.CBData)
@@ -1058,9 +1059,10 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								_ = comCall(h.CmdList, 14, uintptr(gx), uintptr(gy), uintptr(gz))
 							}
 							csDispatchCount++
-							if h.PagePoolBuf != 0 {
+							if h.PagePoolBuf != 0 && d.HostPSO != lastCSPSO {
 								uavBr := d3d12ResourceBarrier{Type: 2, Resource: h.PagePoolBuf}
 								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&uavBr)))
+								lastCSPSO = d.HostPSO
 							}
 						}
 						continue
@@ -1433,7 +1435,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							continue
 						}
 						if h.UploadCBPtr != 0 && (len(d.PSCBData) > 0 || len(d.CBData) > 0) {
-							cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 384<<20)
+							cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 192<<20)
 							psSlot := uint64((idxPass*2+1)%1024) * 16384
 							dstPS := cbAll[psSlot : psSlot+16384]
 							clear(dstPS)
@@ -1509,7 +1511,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					_ = comCall(h.CmdList, 25, pso)           // SetPipelineState
 					// Upload Constant Buffers VS (b0, param 0) et PS (b1, param 2) : 16 KiB alignés chacun
 					if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
-						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 384<<20)
+						cbAll := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&h.UploadCBPtr))), 192<<20)
 						vsSlot := (cbAllocSlot % maxCBSlots) * 16384
 						cbAllocSlot++
 						dstVS := cbAll[vsSlot : vsSlot+16384]
