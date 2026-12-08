@@ -985,11 +985,8 @@ VSOut VSMain(uint id : SV_VertexID) {
     return o;
 }
 float4 PSMain(VSOut i) : SV_Target {
-    float t = float(RootConst[0].x) * 0.03;
-    float pulse = 0.08 + 0.04 * sin(t + float(RootConst[0].y) * 1.1);
-    float3 base = float3(0.04 + pulse * 0.4, 0.05 + pulse * 0.5, 0.10 + pulse);
-    float vign = 1.0 - 0.35 * dot(i.uv - 0.5, i.uv - 0.5);
-    return float4(base * vign, 1.0);
+    discard;
+    return float4(0.0, 0.0, 0.0, 0.0);
 }
 `
 	pso, err := h.CompileGraphicsPSO(hlslSrc, "VSMain", hlslSrc, "PSMain", nil)
@@ -1144,9 +1141,9 @@ struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 float4 PSMain(VSOut i) : SV_Target {
     float4 c = TexHDR.Sample(Samp0, i.uv);
     float luma = max(c.r, max(c.g, c.b));
-    clip(luma - 0.05);
-    if (c.b < 0.12 && luma < 0.45) discard;
-    return float4(saturate(c.rgb), saturate((luma - 0.05) * 2.5));
+    clip(luma - 0.08);
+    if (c.b < 0.12 && luma < 0.55) discard;
+    return float4(saturate(c.rgb), saturate((luma - 0.08) * 3.0));
 }
 `
 			if psOv, errOv := CompileHLSL(blitOverlayHLSL, "PSMain", "ps_5_0"); errOv == nil {
