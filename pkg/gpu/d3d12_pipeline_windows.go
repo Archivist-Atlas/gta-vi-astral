@@ -1141,9 +1141,9 @@ struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 float4 PSMain(VSOut i) : SV_Target {
     float4 c = TexHDR.Sample(Samp0, i.uv);
     float luma = max(c.r, max(c.g, c.b));
-    clip(luma - 0.08);
-    if (c.b < 0.12 && luma < 0.55) discard;
-    return float4(saturate(c.rgb), saturate((luma - 0.08) * 3.0));
+    clip(luma - 0.12);
+    if (c.b < 0.18) discard;
+    return float4(saturate(c.rgb), saturate((luma - 0.12) * 3.0));
 }
 `
 			if psOv, errOv := CompileHLSL(blitOverlayHLSL, "PSMain", "ps_5_0"); errOv == nil {
