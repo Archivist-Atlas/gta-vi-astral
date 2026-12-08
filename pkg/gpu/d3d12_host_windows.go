@@ -147,9 +147,11 @@ type HostD3D12 struct {
 	ReplayRootSig      uintptr
 	ReplayPSO          uintptr
 	YUVPSO             uintptr
-	BlitHDRToBBPSO     uintptr
-	BlitHDRToHDRPSO    uintptr
-	GammaCompositePSO  uintptr
+	BlitHDRToBBPSO      uintptr
+	BlitHDRToHDRPSO     uintptr
+	BlitHDRToHDRBlendPSO uintptr
+	DeferredStandinPSO   uintptr
+	GammaCompositePSO    uintptr
 	ComputeRootSig     uintptr
 	ComputeUAVBuf      uintptr
 	ComputeUAVGPU      uint64
@@ -1000,6 +1002,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								}
 								csRootBound = true
 							}
+							var curCSCBGPU uint64
 							if h.UploadCBPtr != 0 && h.UploadCBGPU != 0 {
 								cbSlot := (cbAllocSlot % maxCBSlots) * 16384
 								cbAllocSlot++
@@ -1014,11 +1017,24 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								}
 								ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 16)
 								copy(ud, d.UserData[:])
-								_ = comCall(h.CmdList, 37, 0, uintptr(h.UploadCBGPU+cbSlot))
+								curCSCBGPU = h.UploadCBGPU + cbSlot
+								_ = comCall(h.CmdList, 37, 0, uintptr(curCSCBGPU))
 							}
 							if d.IndirectArgVA != 0 && h.CmdSigDispatch != 0 && h.prepareIndirectArgsFromPagePool(d.IndirectArgVA) {
+								// prepareIndirectArgsFromPagePool a changé la ComputeRootSignature (ClampCS) :
+								// en D3D12, SetComputeRootSignature invalide TOUS les paramètres racines Compute —
+								// il FAUT ré-attacher b0 (UserData + CBData), u0, t0..t3 et PageTableGPU !
 								_ = comCall(h.CmdList, 29, h.ComputeRootSig)
+								if curCSCBGPU != 0 {
+									_ = comCall(h.CmdList, 37, 0, uintptr(curCSCBGPU))
+								}
 								_ = comCall(h.CmdList, 41, 1, uintptr(h.ComputeUAVGPU))
+								if h.NullSRVGPU != 0 {
+									_ = comCall(h.CmdList, 31, 2, h.NullSRVGPU)
+									_ = comCall(h.CmdList, 31, 3, h.NullSRVGPU)
+									_ = comCall(h.CmdList, 31, 4, h.NullSRVGPU)
+									_ = comCall(h.CmdList, 31, 5, h.NullSRVGPU)
+								}
 								if h.PageTableGPU != 0 {
 									_ = comCall(h.CmdList, 39, 6, uintptr(h.PageTableGPU))
 								}
@@ -1234,6 +1250,46 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					// 2. Liaison du SRV t0 : priorité au RenderTarget offscreen hôte si SRVGuestVA correspond !
 					if d.SRVGuestVA != 0 && d.SRVGuestVA != curTargetVA {
 						if srcRT, ok := h.RTCache[d.SRVGuestVA]; ok && srcRT != nil {
+							// Stand-in Deferred Ambient + G-Buffer 3D Lighting sur le Tonemap final (0x1020000000 / 0x1058BA0000 -> SwapChain) :
+							// éclaire la vraie géométrie 3D du G-Buffer MRT1 (0x101B590000) + MRT0 Albedo (0x101C3A0000) + Sky (0x102B510000)
+							// tout en préservant 100% du vrai HDR du jeu et l'overlay UI alpha-blended par-dessus !
+							if curTargetVA == 0 && !yuvRenderedThisFrame && h.DeferredStandinPSO != 0 &&
+								(d.SRVGuestVA == 0x1020000000 || d.SRVGuestVA == 0x1058BA0000) {
+								rtNorm := h.RTCache[0x101B590000]
+								if rtNorm != nil && rtNorm.res != 0 {
+									prepSRV := func(rt *hostRTEntry) uintptr {
+										if rt == nil || rt.res == 0 {
+											return h.NullSRVGPU
+										}
+										if rt.state != 0xC0 {
+											br := d3d12ResourceBarrier{Resource: rt.res, Subresource: 0xFFFFFFFF, StateBefore: rt.state, StateAfter: 0xC0}
+											_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br)))
+											rt.state = 0xC0
+										}
+										return rt.srvGPU
+									}
+									srvHDR := prepSRV(srcRT)
+									srvAlb := prepSRV(h.RTCache[0x101C3A0000])
+									srvNorm := prepSRV(rtNorm)
+									srvSky := prepSRV(h.RTCache[0x102B510000])
+									if curVPW != h.Width || curVPH != h.Height {
+										vpB := d3d12Viewport{Width: float32(h.Width), Height: float32(h.Height), MinDepth: 0, MaxDepth: 1}
+										scB := d3d12Rect{Right: int32(h.Width), Bottom: int32(h.Height)}
+										_ = comCall(h.CmdList, 21, 1, uintptr(unsafe.Pointer(&vpB)))
+										_ = comCall(h.CmdList, 22, 1, uintptr(unsafe.Pointer(&scB)))
+										curVPW, curVPH = h.Width, h.Height
+									}
+									_ = comCall(h.CmdList, 20, 4) // TRIANGLELIST
+									_ = comCall(h.CmdList, 25, h.DeferredStandinPSO)
+									_ = comCall(h.CmdList, 32, 1, srvHDR)
+									_ = comCall(h.CmdList, 32, 3, srvAlb)
+									_ = comCall(h.CmdList, 32, 4, srvNorm)
+									_ = comCall(h.CmdList, 32, 5, srvSky)
+									_ = comCall(h.CmdList, 12, 3, 1, 0, 0)
+									bbDrawnThisFrame = true
+									continue
+								}
+							}
 							// Si ce draw est un composite plein écran (3 sommets) vers le backbuffer hôte OU un autre RT offscreen
 							// (ex: vidéo 4K YUV 0xB58000000 -> 0x105B7A0000 -> backbuffer, ou passe post-process sans PSO compilé),
 							// copier directement srcRT -> dstRes par CopyResource. En revanche, les vrais shaders 3D DXIL SM 6.6
@@ -1254,7 +1310,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 										if !rtHasDraws[d.SRVGuestVA] {
 											continue
 										}
-										if d.HostPSO != 0 {
+										if d.HostPSO != 0 && d.IsDXIL {
 											goto bindSRVFully
 										}
 									}
@@ -1303,7 +1359,13 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 										curVPW, curVPH = dstW, dstH
 									}
 									_ = comCall(h.CmdList, 20, 4) // TRIANGLELIST
-									_ = comCall(h.CmdList, 25, h.BlitHDRToHDRPSO)
+									blitPSO := h.BlitHDRToHDRPSO
+									if dstRT == nil && bbDrawnThisFrame && h.BlitHDRToHDRBlendPSO != 0 {
+										// Composite UI Scaleform (ex: 0x1053E30000) PAR-DESSUS la scène 3D/vidéo déjà dessinée
+										// sur le SwapChain : alpha blend (ONE, INV_SRC_ALPHA) pour préserver 100% de la 3D !
+										blitPSO = h.BlitHDRToHDRBlendPSO
+									}
+									_ = comCall(h.CmdList, 25, blitPSO)
 									_ = comCall(h.CmdList, 32, 1, srcRT.srvGPU)
 									_ = comCall(h.CmdList, 12, 3, 1, 0, 0)
 									if dstRT != nil {
@@ -1694,9 +1756,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				h.scene3DCount++
 				if !yuvRenderedThisFrame {
 					h.live3DCount++
-					if len(draws) >= 400 {
+					if len(draws) >= 2000 {
 						h.world3DCount++
-						if h.world3DCount == 5 || h.world3DCount == 25 {
+						if h.world3DCount == 5 || h.world3DCount == 25 || h.world3DCount == 60 {
 							h.pending3DSnap = true
 							h.pending3DIsWorld = true
 							h.lastSnap3D = h.world3DCount
@@ -1771,7 +1833,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				prefix = "astral_3d_live"
 			}
 			h.saveReadbackPNG(fmt.Sprintf("%s\\%s_%d.png", os.TempDir(), prefix, h.lastSnap3D))
-			if (h.pending3DIsLive && h.lastSnap3D == 10) || (h.pending3DIsWorld && (h.lastSnap3D == 5 || h.lastSnap3D == 25)) {
+			if (h.pending3DIsLive && h.lastSnap3D == 10) || (h.pending3DIsWorld && (h.lastSnap3D == 5 || h.lastSnap3D == 25 || h.lastSnap3D == 60)) {
 				h.dumpNonBlackOffscreenRTs()
 			}
 			if h.pending3DIsWorld && h.lastSnap3D == 5 {

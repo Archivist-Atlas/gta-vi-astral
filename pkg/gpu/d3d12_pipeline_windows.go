@@ -1025,6 +1025,57 @@ float4 PSMain(VSOut i) : SV_Target {
 	if yuvPSO, yerr := h.CompileGraphicsPSO(yuvHLSL, "VSMain", yuvHLSL, "PSMain", nil); yerr == nil && yuvPSO != 0 {
 		h.YUVPSO = yuvPSO
 	}
+	// Stand-in Deferred Ambient + Directional Lighting (inspiré de ScarlettPort ambient.rs) :
+	// combine le vrai HDR du jeu (t0), le G-Buffer MRT0 Albedo (t1), le G-Buffer MRT1 Normals 3D (t2)
+	// et l'Atmosphère/Ciel réel (t3) pour éclairer la vraie géométrie 3D du jeu sans BVH/DXR.
+	deferredStandinHLSL := `
+Texture2D<float4> TexHDR  : register(t0);
+Texture2D<float4> TexAlb  : register(t1);
+Texture2D<float4> TexNorm : register(t2);
+Texture2D<float4> TexSky  : register(t3);
+SamplerState Samp0 : register(s0);
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+VSOut VSMain(uint id : SV_VertexID) {
+    VSOut o;
+    o.uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return o;
+}
+float3 ACESFilm(float3 x) {
+    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
+}
+float4 PSMain(VSOut i) : SV_Target {
+    float3 hdr  = max(TexHDR.Sample(Samp0, i.uv).rgb, 0.0);
+    float3 alb  = max(TexAlb.Sample(Samp0, i.uv).rgb, 0.0);
+    float4 nEnc = TexNorm.Sample(Samp0, i.uv);
+    float3 sky  = max(TexSky.Sample(Samp0, i.uv).rgb, 0.0);
+    // Détection géométrie 3D réelle dans le G-Buffer MRT1 (0x101B590000)
+    float hasGeom = step(0.002, abs(nEnc.r) + abs(nEnc.g) + abs(nEnc.b));
+    float3 col;
+    if (hasGeom > 0.5) {
+        float3 N = normalize(nEnc.rgb * 2.0 - 1.0 + float3(0.0, 0.0, 1e-4));
+        float3 baseAlb = (dot(alb, float3(1.0, 1.0, 1.0)) > 0.01) ? alb : float3(0.56, 0.54, 0.52);
+        // Lumière directionnelle + hémisphère ciel/sol (Vice City sunset/night)
+        float3 L = normalize(float3(0.45, 0.65, 0.61));
+        float ndl = saturate(dot(N, L));
+        float hemi = 0.5 + 0.5 * N.y;
+        float3 skyAmb = lerp(float3(0.10, 0.12, 0.18), max(sky * 0.45, float3(0.28, 0.24, 0.34)), hemi);
+        float3 lit = baseAlb * (skyAmb + float3(0.95, 0.84, 0.72) * ndl * 0.85);
+        col = hdr + lit;
+    } else {
+        // Fond ciel/atmosphère réel du jeu (0x1058BA0000 / 0x102B510000)
+        float3 bg = (dot(hdr, float3(1.0, 1.0, 1.0)) > 0.002) ? hdr : (sky * 0.35);
+        col = bg;
+    }
+    col = ACESFilm(col);
+    col = pow(saturate(col), 1.0 / 2.2);
+    return float4(col, 1.0);
+}
+`
+	if dsPSO, derr := h.CompileGraphicsPSO(deferredStandinHLSL, "VSMain", deferredStandinHLSL, "PSMain", nil); derr == nil && dsPSO != 0 {
+		h.DeferredStandinPSO = dsPSO
+		slog.Info("Host D3D12 DeferredStandinPSO compilé (G-Buffer MRT0+MRT1+Sky -> HDR)")
+	}
 	// PSO de blit final HDR (R16G16B16A16_FLOAT -> SwapChain R8G8B8A8_UNORM)
 	blitHDRHLSL := `
 Texture2D<float4> TexHDR : register(t0);
@@ -1082,6 +1133,40 @@ float4 PSMain(VSOut i) : SV_Target {
 			runtime.KeepAlive(&bDesc)
 			if int32(hrBH) >= 0 && blitHDRPSO != 0 {
 				h.BlitHDRToHDRPSO = blitHDRPSO
+			}
+			// Variante overlay UI (0x1053E30000) par-dessus la scène 3D déjà rendue sur le SwapChain :
+			// clip() rejette tous les pixels noirs (0,0,0,a) quel que soit l'alpha du ClearRenderTargetView,
+			// préservant 100% de la 3D en dessous tout en affichant nettement les textes ("VICE CITY", "ROCKSTAR PRESENTS") !
+			blitOverlayHLSL := `
+Texture2D<float4> TexHDR : register(t0);
+SamplerState Samp0 : register(s0);
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 PSMain(VSOut i) : SV_Target {
+    float4 c = TexHDR.Sample(Samp0, i.uv);
+    float luma = max(c.r, max(c.g, c.b));
+    clip(luma - 0.01);
+    return float4(saturate(c.rgb), saturate(luma * 2.0));
+}
+`
+			if psOv, errOv := CompileHLSL(blitOverlayHLSL, "PSMain", "ps_5_0"); errOv == nil {
+				bDesc.PS = d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psOv[0])), Len: uintptr(len(psOv))}
+				bDesc.BlendState.RenderTarget[0].BlendEnable = 1
+				bDesc.BlendState.RenderTarget[0].SrcBlend = 5       // D3D12_BLEND_SRC_ALPHA
+				bDesc.BlendState.RenderTarget[0].DestBlend = 6      // D3D12_BLEND_INV_SRC_ALPHA
+				bDesc.BlendState.RenderTarget[0].BlendOp = 1        // ADD
+				bDesc.BlendState.RenderTarget[0].SrcBlendAlpha = 2  // ONE
+				bDesc.BlendState.RenderTarget[0].DestBlendAlpha = 6 // INV_SRC_ALPHA
+				bDesc.BlendState.RenderTarget[0].BlendOpAlpha = 1   // ADD
+				var blitHDRBlendPSO uintptr
+				psoCreateMu.Lock()
+				hrBHB := comCall(h.Device, 10, uintptr(unsafe.Pointer(&bDesc)), uintptr(unsafe.Pointer(&guidID3D12PipelineState[0])), uintptr(unsafe.Pointer(&blitHDRBlendPSO)))
+				psoCreateMu.Unlock()
+				runtime.KeepAlive(vsB)
+				runtime.KeepAlive(psOv)
+				runtime.KeepAlive(&bDesc)
+				if int32(hrBHB) >= 0 && blitHDRBlendPSO != 0 {
+					h.BlitHDRToHDRBlendPSO = blitHDRBlendPSO
+				}
 			}
 		}
 	}
