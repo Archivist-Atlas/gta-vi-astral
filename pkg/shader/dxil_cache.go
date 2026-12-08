@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 )
 
-const dxilCacheVersion = "dxil-v42"
+const dxilCacheVersion = "dxil-v43"
 
 var (
 	dxilCacheDirOnce sync.Once

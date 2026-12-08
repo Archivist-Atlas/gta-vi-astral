@@ -3221,8 +3221,12 @@ func newD3D12XDevice() uintptr {
 			if isGuestReadable(descPtr+16, 8) {
 				placementAddr = *(*uint64)(osPtr(descPtr + 16))
 			}
-			if n > 0 && n <= 1_048_576 {
-				numDescs = uintptr(n)
+			if n > 0 {
+				if n > 524288 {
+					numDescs = 524288
+				} else {
+					numDescs = uintptr(n)
+				}
 			}
 			switch heapType {
 			case 0:

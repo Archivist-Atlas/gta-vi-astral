@@ -44,7 +44,7 @@ var (
 	bindlessTableMap      = make(map[uintptr]uint32, 4096)
 	bindlessPageToVA      = make(map[uint32]uintptr, 4096)
 	bindlessPendingSet    = make(map[uint32]struct{}, 4096)
-	bindlessNextDynSlot   uint32 = 4096 // Slots 0..4095 = miroir direct du heap principal ; 4096..949999 = tables multi-heaps
+	bindlessNextDynSlot   uint32 = 524288 // Slots 0..524287 = miroir direct 1:1 des textures matériaux/UI ; 524288..929999 = tables dynamiques
 	bindlessPendingTables []bindlessTableReq
 )
 
@@ -115,7 +115,7 @@ func AllocHostBindlessTable(baseDesc uintptr, count uint32) uint32 {
 			clear(bindlessTableMap)
 			clear(bindlessPageToVA)
 			clear(bindlessPendingSet)
-			bindlessNextDynSlot = 4096
+			bindlessNextDynSlot = 524288
 		}
 		pageBaseSlot = bindlessNextDynSlot
 		bindlessNextDynSlot += 2048
@@ -210,9 +210,15 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		h.bindlessValidBase = guestHeapBase
 		h.bindlessValidBytes = heapBytes
 		bindlessTouchMu.Lock()
-		if numDescs > bindlessMainCount {
+		// Conserve bindlessMainCount <= 4096 pour AllocHostBindlessTable (mapping dynamique pageVA sûr),
+		// tandis que la fenêtre glissante scanne les 524 288 slots 1:1 des textures matériaux/UI sans collision !
+		mc := numDescs
+		if mc > 4096 {
+			mc = 4096
+		}
+		if mc > bindlessMainCount {
 			bindlessMainBase = guestHeapBase
-			bindlessMainCount = numDescs
+			bindlessMainCount = mc
 		}
 		bindlessTouchMu.Unlock()
 	}
@@ -462,7 +468,7 @@ type d3d12Tex2DUAVDesc struct {
 					h.BindlessHashes[slot] = hash
 					mirroredTex++
 					dirtyCount++
-				} else if dim == 3 && len(deferredTex) < 32 && va >= 0x10000 && h.CmdAlloc != 0 && h.CmdList != 0 {
+				} else if dim == 3 && len(deferredTex) < 64 && va >= 0x10000 && h.CmdAlloc != 0 && h.CmdList != 0 {
 					// Diffère l'upload des nouvelles textures 2D APRÈS la boucle pendingTables pour ne JAMAIS
 					// bloquer le miroir rapide des buffers/RTs des Mesh Shaders et Compute Shaders !
 					tw, th, tfmt, tswz := w[4], w[5], w[1], w[7]&0xFFFF
@@ -599,14 +605,18 @@ type d3d12Tex2DUAVDesc struct {
 		}
 		mirrorDescAt(slot, guestHeapBase+uintptr(slot)*32)
 	}
-	if numDescs > 4096 && time.Since(tStart) < 25*time.Millisecond {
-		if h.bindlessScanCursor < 4096 || h.bindlessScanCursor >= numDescs {
+	scanLimit := numDescs
+	if scanLimit > 524288 {
+		scanLimit = 524288
+	}
+	if scanLimit > 4096 && time.Since(tStart) < 25*time.Millisecond {
+		if h.bindlessScanCursor < 4096 || h.bindlessScanCursor >= scanLimit {
 			h.bindlessScanCursor = 4096
 		}
-		const windowSize uint32 = 32768
+		const windowSize uint32 = 65536
 		endSlot := h.bindlessScanCursor + windowSize
-		if endSlot > numDescs {
-			endSlot = numDescs
+		if endSlot > scanLimit {
+			endSlot = scanLimit
 		}
 		for slot := h.bindlessScanCursor; slot < endSlot && dirtyCount < maxUpdatesPerFrame; slot++ {
 			if slot&511 == 0 && time.Since(tStart) > 25*time.Millisecond {
@@ -616,7 +626,7 @@ type d3d12Tex2DUAVDesc struct {
 			mirrorDescAt(slot, guestHeapBase+uintptr(slot)*32)
 		}
 		h.bindlessScanCursor = endSlot
-		if h.bindlessScanCursor >= numDescs {
+		if h.bindlessScanCursor >= scanLimit {
 			h.bindlessScanCursor = 4096
 		}
 	}

@@ -2319,11 +2319,38 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			vaddr := ins.Word1 & 0xFF
 			vdata := (ins.Word1 >> 8) & 0xFF
 			srsrc := (ins.Word1 >> 16) & 0x1F
-			coordX := vReg[vaddr]
-			coordY := vReg[(vaddr+1)&0xFF]
-			if ins.Size == 12 {
-				coordY = vReg[ins.Literal&0xFF]
+			mimgAddrReg := func(k uint32) uint32 {
+				if k == 0 {
+					return vaddr
+				}
+				if ins.NSACount > 0 {
+					idx := k - 1
+					w := idx / 4
+					if w < uint32(ins.NSACount) {
+						return (ins.NSA[w] >> ((idx % 4) * 8)) & 0xFF
+					}
+				}
+				return (vaddr + k) & 0xFF
 			}
+			// Décalage exact des arguments préfixes GFX10 avant (u, v) pour image_sample* (0x20..0x3F) :
+			// bit4 (_o)=+1, bit3 (_c)=+1, low3==2/3 (_d)=+4, low3==5/6 (_b)=+1, 0x27 (_lz)=+0.
+			coordOff := uint32(0)
+			if op >= 0x20 && op <= 0x3F {
+				if (op & 0x10) != 0 {
+					coordOff++
+				}
+				if (op & 0x08) != 0 {
+					coordOff++
+				}
+				low3 := op & 0x07
+				if low3 == 2 || low3 == 3 {
+					coordOff += 4
+				} else if low3 == 5 || low3 == 6 {
+					coordOff++
+				}
+			}
+			coordX := vReg[mimgAddrReg(coordOff)]
+			coordY := vReg[mimgAddrReg(coordOff+1)]
 			u := asF32(coordX)
 			v := asF32(coordY)
 			if op >= 0x08 && op <= 0x0F { // image_store
