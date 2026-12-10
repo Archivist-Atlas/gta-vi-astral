@@ -308,8 +308,14 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 			dst = make([]byte, dstSize)
 		} else {
 			if !isGuestWritable(dstPtr, uint64(dstSize)) && dstPtr >= 0x10000000 && dstSize > 0 {
+				// Micro-attente si xmem_windows.go est en cours de re-mappage (unmapLocked -> mapRunLocked)
+				for retry := 0; retry < 20 && !isGuestWritable(dstPtr, uint64(dstSize)); retry++ {
+					time.Sleep(200 * time.Microsecond)
+				}
+			}
+			if !isGuestWritable(dstPtr, uint64(dstSize)) && dstPtr >= 0x10000000 && dstSize > 0 {
 				// Parcourt chaque sous-région VirtualQuery pour committer les pages réservées (MEM_RESERVE)
-				// ou allouer les trous libres (MEM_FREE) même quand dstSize traverse plusieurs allocations 64 KiB.
+				// ou déprotéger les pages committées sans jamais écraser un placeholder MEM_FREE XMem.
 				type mbiDS struct {
 					BaseAddress       uintptr
 					AllocationBase    uintptr
@@ -340,10 +346,6 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 					}
 					if mbi.State == 0x2000 /* MEM_RESERVE */ {
 						_, _, _ = k32VirtualAlloc.Call(cur, span, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */)
-					} else if mbi.State == 0x10000 /* MEM_FREE */ {
-						b64 := cur &^ 0xFFFF
-						s64 := ((cur + span - b64) + 0xFFFF) &^ 0xFFFF
-						_, _, _ = k32VirtualAlloc.Call(b64, s64, 0x3000 /* MEM_RESERVE|MEM_COMMIT */, 0x04 /* PAGE_READWRITE */)
 					} else if mbi.State == 0x1000 /* MEM_COMMIT */ {
 						prot := mbi.Protect & 0xFF
 						if prot != 0x04 && prot != 0x08 && prot != 0x40 && prot != 0x80 {
@@ -542,7 +544,7 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 				written, rerr = io.ReadFull(zr, dst)
 				_ = zr.Close()
 				ds.bytesRead.Add(uint64(written))
-				if srcSize > dstSize {
+				if srcSize > dstSize || dstSize == 65536 {
 					recordChunk(srcPtr, opts, srcOff, srcSize)
 				}
 				if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
@@ -614,11 +616,9 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		return resHR
 	}
 	runBatch := func(cmds []dsPendingCmd) {
-		// Exécute les lots consécutifs de lectures indépendantes en parallèle entre barrières Status/Signal
-		workers := runtime.GOMAXPROCS(0)
-		if workers > 8 {
-			workers = 8
-		}
+		// Exécution séquentielle stricte dans l'ordre du lot pour garantir 0 course entre
+		// lectures chevauchantes, continuations multi-pages (ZLIB/BCPack) et optMemSrc.
+		workers := 1
 		batchHR := uint32(hresultOK)
 		for i := 0; i < len(cmds); {
 			if cmds[i].kind == dsCmdRead {

@@ -217,6 +217,14 @@ func (p *physAllocator) mapPages(address, n, pagesPtr uintptr) uintptr {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if pagesPtr != 0 && n == 1 {
+		id0 := *(*uintptr)(osPtr(pagesPtr))
+		if want, okW := p.pages[id0]; okW {
+			if cur, okC := p.findSliceLocked(address); okC && cur == want {
+				return address
+			}
+		}
+	}
 	p.unmapLocked(address, n*xmemPageSize)
 	if pagesPtr == 0 {
 		return address
