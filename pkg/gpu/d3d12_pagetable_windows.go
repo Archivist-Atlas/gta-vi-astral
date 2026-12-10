@@ -20,7 +20,7 @@ const (
 	DefaultNullUAVSlot    uint32 = 990000
 	BindlessUAVVASRVSlot  uint32 = 990001
 	bindlessUAVVAMaxSlots uint32 = 1000000
-	PageTableMaxViews     uint32 = 16384
+	PageTableMaxViews     uint32 = 19968
 
 	pageTablePageSize uint64 = 65536                  // 64 KiB par page (alignement matériel Xbox Series / D3D12)
 	pageTableL1Bytes  uint64 = 4096 * 4               // 16 KiB (4096 régions de 256 MiB = 1 TiB / 40-bit VA)

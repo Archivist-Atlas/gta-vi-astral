@@ -29,6 +29,7 @@ var (
 	k32VirtualAlloc         = k32.NewProc("VirtualAlloc")
 	k32VirtualFree          = k32.NewProc("VirtualFree")
 	k32VirtualQuery         = k32.NewProc("VirtualQuery")
+	k32VirtualProtect       = k32.NewProc("VirtualProtect")
 	k32HeapAlloc            = k32.NewProc("HeapAlloc")
 	k32HeapFree             = k32.NewProc("HeapFree")
 	k32GetProcHeap          = k32.NewProc("GetProcessHeap")

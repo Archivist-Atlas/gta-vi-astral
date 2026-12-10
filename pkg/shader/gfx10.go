@@ -226,8 +226,8 @@ func usesLiteral32(enc GFX10Encoding, w0 uint32) bool {
 	switch enc {
 	case EncVOP2:
 		op := (w0 >> 25) & 0x3F
-		if op == 0x23 || op == 0x24 || op == 0x2C || op == 0x2D || op == 0x37 || op == 0x38 {
-			// v_madmk_f32 / v_madak_f32 / v_fmamk_f32 / v_fmaak_f32 / v_fmamk_f16 / v_fmaak_f16 portent toujours un littéral 32-bit
+		if op == 0x20 || op == 0x21 || op == 0x23 || op == 0x24 || op == 0x2C || op == 0x2D || op == 0x37 || op == 0x38 {
+			// v_madmk_f32 / v_madak_f32 (0x20/0x21 GFX10, 0x23/0x24 GFX9) / v_fmamk_f32 / v_fmaak_f32 / f16 portent toujours un littéral 32-bit
 			return true
 		}
 		return (w0 & 0x1FF) == 0xFF

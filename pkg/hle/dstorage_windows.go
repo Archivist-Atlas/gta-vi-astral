@@ -307,6 +307,53 @@ func bindDirectStorage(t *LiveTable, vfs *VirtualFS) {
 		if isPageDst {
 			dst = make([]byte, dstSize)
 		} else {
+			if !isGuestWritable(dstPtr, uint64(dstSize)) && dstPtr >= 0x10000000 && dstSize > 0 {
+				// Parcourt chaque sous-région VirtualQuery pour committer les pages réservées (MEM_RESERVE)
+				// ou allouer les trous libres (MEM_FREE) même quand dstSize traverse plusieurs allocations 64 KiB.
+				type mbiDS struct {
+					BaseAddress       uintptr
+					AllocationBase    uintptr
+					AllocationProtect uint32
+					PartitionID       uint16
+					_pad0             uint16
+					RegionSize        uintptr
+					State             uint32
+					Protect           uint32
+					Type              uint32
+					_pad1             uint32
+				}
+				cur := dstPtr
+				end := dstPtr + uintptr(dstSize)
+				for cur < end {
+					var mbi mbiDS
+					r, _, _ := k32VirtualQuery.Call(cur, uintptr(unsafe.Pointer(&mbi)), unsafe.Sizeof(mbi))
+					if r == 0 || mbi.RegionSize == 0 {
+						break
+					}
+					next := mbi.BaseAddress + mbi.RegionSize
+					if next <= cur {
+						break
+					}
+					span := next - cur
+					if cur+span > end {
+						span = end - cur
+					}
+					if mbi.State == 0x2000 /* MEM_RESERVE */ {
+						_, _, _ = k32VirtualAlloc.Call(cur, span, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */)
+					} else if mbi.State == 0x10000 /* MEM_FREE */ {
+						b64 := cur &^ 0xFFFF
+						s64 := ((cur + span - b64) + 0xFFFF) &^ 0xFFFF
+						_, _, _ = k32VirtualAlloc.Call(b64, s64, 0x3000 /* MEM_RESERVE|MEM_COMMIT */, 0x04 /* PAGE_READWRITE */)
+					} else if mbi.State == 0x1000 /* MEM_COMMIT */ {
+						prot := mbi.Protect & 0xFF
+						if prot != 0x04 && prot != 0x08 && prot != 0x40 && prot != 0x80 {
+							var oldProt uint32
+							_, _, _ = k32VirtualProtect.Call(cur, span, 0x04 /* PAGE_READWRITE */, uintptr(unsafe.Pointer(&oldProt)))
+						}
+					}
+					cur = next
+				}
+			}
 			if !isGuestWritable(dstPtr, uint64(dstSize)) {
 				slog.Warn("IDStorageQueueX!EnqueueRequest destination non inscriptible ignorée",
 					"dst", fmt.Sprintf("0x%X", dstPtr), "dstSize", dstSize, "opts", fmt.Sprintf("0x%x", opts))

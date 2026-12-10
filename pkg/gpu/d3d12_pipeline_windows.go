@@ -103,8 +103,9 @@ type hostRTEntry struct {
 	width     uint32
 	height    uint32
 	state     uint32 // 0x4 = RENDER_TARGET, 0x8 = UNORDERED_ACCESS, 0xC0 = ALL_SHADER_RESOURCE
-	initClear bool
-	isUAV     bool
+	initClear  bool
+	isUAV      bool
+	hasContent bool
 }
 
 type d3d12IndexBufferView struct {
@@ -770,14 +771,22 @@ func CreateHostMeshPSOFromDXIL(msBC, psBC []byte, blend *HostBlendState) (uintpt
 	var rtvSub subRTVs
 	var dsvSub subDSVFmt
 	var dsSub d3d12DepthStencilDesc
+	isDualSrc := blend != nil && ((blend.SrcBlend >= 16 && blend.SrcBlend <= 19) ||
+		(blend.DestBlend >= 16 && blend.DestBlend <= 19) ||
+		(blend.SrcBlendAlpha >= 16 && blend.SrcBlendAlpha <= 19) ||
+		(blend.DestBlendAlpha >= 16 && blend.DestBlendAlpha <= 19))
 	if len(psBC) > 0 {
-		for rtIdx := 1; rtIdx < 4; rtIdx++ {
-			bDesc.RenderTarget[rtIdx] = d3d12RenderTargetBlendDesc{
-				SrcBlend: 2, DestBlend: 1, BlendOp: 1, SrcBlendAlpha: 2, DestBlendAlpha: 1, BlendOpAlpha: 1, RenderTargetWriteMask: 0x0F,
-			}
-		}
 		psSub = d3d12ShaderBytecode{Ptr: uintptr(unsafe.Pointer(&psBC[0])), Len: uintptr(len(psBC))}
-		rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{10, 10, 10, 10}, Num: 4}
+		if isDualSrc {
+			rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{10}, Num: 1}
+		} else {
+			for rtIdx := 1; rtIdx < 4; rtIdx++ {
+				bDesc.RenderTarget[rtIdx] = d3d12RenderTargetBlendDesc{
+					SrcBlend: 2, DestBlend: 1, BlendOp: 1, SrcBlendAlpha: 2, DestBlendAlpha: 1, BlendOpAlpha: 1, RenderTargetWriteMask: 0x0F,
+				}
+			}
+			rtvSub = subRTVs{Typ: 15, Formats: [8]uint32{10, 10, 10, 10}, Num: 4}
+		}
 		dsvSub = subDSVFmt{Typ: 16, Fmt: 40} // D32_FLOAT (Reverse-Z)
 		dsSub = d3d12DepthStencilDesc{DepthEnable: 1, DepthWriteMask: 1, DepthFunc: 7 /* GREATER_EQUAL */}
 	} else {
@@ -812,6 +821,7 @@ func CreateHostMeshPSOFromDXIL(msBC, psBC []byte, blend *HostBlendState) (uintpt
 	runtime.KeepAlive(&stream)
 	runtime.KeepAlive(&sd)
 	if int32(hr) < 0 || pso == 0 {
+		h.dumpDebugMessages()
 		return 0, fmt.Errorf("CreatePipelineState(Mesh DXIL SM 6.6) échoué (0x%08X)", uint32(hr))
 	}
 	return pso, nil
@@ -1010,9 +1020,14 @@ VSOut VSMain(uint id : SV_VertexID) {
 float4 PSMain(VSOut i) : SV_Target {
     float y = TexY.Sample(Samp0, i.uv).r;
     // Bink2 (psSRVs=[2,1,3,4]) : t0=Y, t1=Cr(V), t2=Cb(U)
-    float v = TexU.Sample(Samp0, i.uv).r - 0.5;
-    float u = TexV.Sample(Samp0, i.uv).r - 0.5;
-    float yy = (y - 16.0/255.0) * (255.0/219.0);
+    float vRaw = TexU.Sample(Samp0, i.uv).r;
+    float uRaw = TexV.Sample(Samp0, i.uv).r;
+    float v = (vRaw < 0.02) ? 0.0 : (vRaw - 0.5);
+    float u = (uRaw < 0.02) ? 0.0 : (uRaw - 0.5);
+    float yy = max(0.0, (y - 16.0/255.0) * (255.0/219.0));
+    float chromaScale = saturate(yy * 12.0);
+    u *= chromaScale;
+    v *= chromaScale;
     float r = saturate(yy + 1.5748 * v);
     float g = saturate(yy - 0.1873 * u - 0.4681 * v);
     float b = saturate(yy + 1.8556 * u);
@@ -1042,27 +1057,32 @@ float3 ACESFilm(float3 x) {
     return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));
 }
 float4 PSMain(VSOut i) : SV_Target {
-    float3 hdr  = max(TexHDR.Sample(Samp0, i.uv).rgb, 0.0);
+    float3 hdr  = TexHDR.Sample(Samp0, i.uv).rgb;
+    if (any(isnan(hdr)) || any(isinf(hdr)) || hdr.r > 100.0 || hdr.g > 100.0 || hdr.b > 100.0) {
+        hdr = float3(0.0, 0.0, 0.0);
+    }
+    hdr = max(hdr, 0.0);
     float3 alb  = max(TexAlb.Sample(Samp0, i.uv).rgb, 0.0);
     float4 nEnc = TexNorm.Sample(Samp0, i.uv);
-    float3 sky  = max(TexSky.Sample(Samp0, i.uv).rgb, 0.0);
-    // Détection géométrie 3D réelle dans le G-Buffer MRT1 (0x101B590000)
-    float hasGeom = step(0.002, abs(nEnc.r) + abs(nEnc.g) + abs(nEnc.b));
+    float4 mrt2 = TexSky.Sample(Samp0, i.uv);
+    // Détection géométrie 3D réelle dans le G-Buffer MRT1 ou MRT2
+    float hasN = step(0.002, abs(nEnc.r) + abs(nEnc.g) + abs(nEnc.b));
+    float hasM2 = step(0.002, abs(mrt2.r) + abs(mrt2.g) + abs(mrt2.b));
+    float hasGeom = max(hasN, hasM2);
     float3 col;
     if (hasGeom > 0.5) {
-        float3 N = normalize(nEnc.rgb * 2.0 - 1.0 + float3(0.0, 0.0, 1e-4));
+        float3 N = (hasN > 0.5) ? normalize(nEnc.rgb * 2.0 - 1.0 + float3(0.0, 0.0, 1e-4)) : normalize(mrt2.rgb * 2.0 - 1.0 + float3(0.0, 0.2, 0.8));
         float3 baseAlb = (dot(alb, float3(1.0, 1.0, 1.0)) > 0.01) ? alb : float3(0.56, 0.54, 0.52);
         // Lumière directionnelle + hémisphère ciel/sol (Vice City sunset/night)
         float3 L = normalize(float3(0.45, 0.65, 0.61));
         float ndl = saturate(dot(N, L));
         float hemi = 0.5 + 0.5 * N.y;
-        float3 skyAmb = lerp(float3(0.10, 0.12, 0.18), max(sky * 0.45, float3(0.28, 0.24, 0.34)), hemi);
+        float3 skyAmb = lerp(float3(0.12, 0.14, 0.20), float3(0.32, 0.26, 0.38), hemi);
         float3 lit = baseAlb * (skyAmb + float3(0.95, 0.84, 0.72) * ndl * 0.85);
         col = hdr + lit;
     } else {
-        // Fond ciel/atmosphère réel du jeu (0x1058BA0000 / 0x102B510000)
-        float3 bg = (dot(hdr, float3(1.0, 1.0, 1.0)) > 0.002) ? hdr : (sky * 0.35);
-        col = bg;
+        // Ciel nocturne / atmosphère Vice City
+        col = (dot(hdr, float3(1.0, 1.0, 1.0)) > 0.002) ? hdr : float3(0.03, 0.04, 0.07);
     }
     col = ACESFilm(col);
     col = pow(saturate(col), 1.0 / 2.2);
@@ -1141,9 +1161,8 @@ struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 float4 PSMain(VSOut i) : SV_Target {
     float4 c = TexHDR.Sample(Samp0, i.uv);
     float luma = max(c.r, max(c.g, c.b));
-    clip(luma - 0.12);
-    if (c.b < 0.18) discard;
-    return float4(saturate(c.rgb), saturate((luma - 0.12) * 3.0));
+    clip(luma - 0.10);
+    return float4(saturate(c.rgb), saturate((luma - 0.10) * 5.0));
 }
 `
 			if psOv, errOv := CompileHLSL(blitOverlayHLSL, "PSMain", "ps_5_0"); errOv == nil {
@@ -1172,7 +1191,7 @@ float4 PSMain(VSOut i) : SV_Target {
 	h.UploadVB, h.UploadVBPtr, h.UploadVBGPU = h.createUploadBuffer(32 << 20)
 	h.UploadIB, h.UploadIBPtr, h.UploadIBGPU = h.createUploadBuffer(16 << 20)
 	h.UploadCB, h.UploadCBPtr, h.UploadCBGPU = h.createUploadBuffer(192 << 20)
-	h.UploadTex, h.UploadTexPtr, _ = h.createUploadBuffer(32 << 20)
+	h.UploadTex, h.UploadTexPtr, _ = h.createUploadBuffer(64 << 20)
 	h.initComputePipeline()
 	h.initIndirectPipeline()
 	slog.Info("Host D3D12 Replay PSO matériel compilé (VS+PS+CS DXBC, RootCBV b0 + SRV t0x64 + UAV u0 + VB/IB)",
@@ -1288,7 +1307,7 @@ func (h *HostD3D12) uploadTexturePixels(res uintptr, tx *HostTextureUpload, fmtI
 	srcRow := bw * bpe
 	rowPitch := (srcRow + 255) &^ 255
 	needBytes := uint64(rowPitch) * uint64(bh)
-	const stagingCap = uint64(32 << 20)
+	const stagingCap = uint64(64 << 20)
 	off := (h.texUploadOff + 511) &^ 511
 	if needBytes == 0 || off+needBytes > stagingCap {
 		return false
@@ -1349,7 +1368,7 @@ func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 	srcRow := bw * bpe
 	rowPitch := (srcRow + 255) &^ 255
 	needBytes := uint64(rowPitch) * uint64(bh)
-	if needBytes == 0 || needBytes > (32<<20) {
+	if needBytes == 0 || needBytes > (64<<20) {
 		return h.NullSRVGPU
 	}
 	heapProps := d3d12HeapProperties{Type: 1 /* DEFAULT */, CreationNodeMask: 1, VisibleNodeMask: 1}
@@ -1376,7 +1395,10 @@ func (h *HostD3D12) ensureHostTexture(tx *HostTextureUpload) uintptr {
 	}
 
 	// Détuilage RDNA2 -> linéaire puis copie dans le buffer staging UPLOAD + CopyTextureRegion
-	_ = h.uploadTexturePixels(res, tx, fmtID, bpe, block)
+	uploadedOK := h.uploadTexturePixels(res, tx, fmtID, bpe, block)
+	if !uploadedOK {
+		pixHash = 0
+	}
 	b := d3d12ResourceBarrier{Resource: res, Subresource: 0xFFFFFFFF, StateBefore: 0x400 /* COPY_DEST */, StateAfter: 0xC0 /* NON_PIXEL | PIXEL_SHADER_RESOURCE */}
 	_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&b)))
 

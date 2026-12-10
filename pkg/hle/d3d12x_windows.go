@@ -976,7 +976,7 @@ func newD3D12XDevice() uintptr {
 		// Ne JAMAIS synchroniser Bindless/PageTable pendant la vidéo d'intro 4K Bink2 seule (< 80 draws) :
 		// garantit 0 ms de latence sur la vidéo et un audio 100 % fluide, tout en gardant Bindless/PageTable
 		// actifs dès que la scène 3D (>= 80 draws) démarre même s'il reste un flux vidéo en transition !
-		if (!hasYUVVideo || len(draws) >= 80) && bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
+		if os.Getenv("ASTRAL_3D_WORLD") == "1" && (!hasYUVVideo || len(draws) >= 80) && bBase != 0 && bCount > 0 && (hasActiveCompute || len(draws) >= 25) {
 			tB := time.Now()
 			gpu.SyncHostBindlessHeap(bBase, bCount, isGuestReadable)
 			gpu.SyncHostPageTable(isGuestReadable)
@@ -1524,7 +1524,11 @@ func newD3D12XDevice() uintptr {
 		}
 		return 0
 	})
+	uiOnlyFast := os.Getenv("ASTRAL_3D_WORLD") != "1"
 	cbListDispatch := syscall.NewCallback(func(this, x, y, z uintptr) uintptr {
+		if uiOnlyFast {
+			return 0
+		}
 		listSlotHits[14].Add(1)
 		st.dispatchCalls.Add(1)
 		st.mu.Lock()
@@ -1675,6 +1679,9 @@ func newD3D12XDevice() uintptr {
 					delete(st.csInFlight, gp.csHash)
 					st.mu.Unlock()
 				}()
+				if uiOnlyFast {
+					return
+				}
 				csCompileSem <- struct{}{}
 				defer func() {
 					time.Sleep(4 * time.Millisecond) // laisse respirer le thread audio Opus & le rendu
@@ -1767,6 +1774,9 @@ func newD3D12XDevice() uintptr {
 					delete(st.meshInFlight, meshKey)
 					st.mu.Unlock()
 				}()
+				if uiOnlyFast {
+					return
+				}
 				meshCompileSem <- struct{}{}
 				defer func() {
 					time.Sleep(2 * time.Millisecond)
@@ -2245,7 +2255,7 @@ func newD3D12XDevice() uintptr {
 			// Propage l'offset en octets dans le heap bindless vers UserData[rootIdx] pour les shaders DXIL SM 6.6
 			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
 			if udOff < 64 {
-				tblCount := uint32(16)
+				tblCount := uint32(64)
 				if rootIdx == 0 {
 					tblCount = 256 // Table 0 globale (offsets jusqu'à +0x1460 = slot 163+)
 				}
@@ -2698,7 +2708,7 @@ func newD3D12XDevice() uintptr {
 			ls := st.getListStateLocked(this)
 			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
 			if udOff < 64 {
-				tblCount := uint32(16)
+				tblCount := uint32(64)
 				if rootIdx == 0 {
 					tblCount = 256
 				}
@@ -2756,11 +2766,46 @@ func newD3D12XDevice() uintptr {
 		}
 		return 0
 	})
+	cbListSetComputeRootUAV := syscall.NewCallback(func(this, rootIdx, gpuVA uintptr) uintptr {
+		listSlotHits[45].Add(1)
+		if gpuVA >= 0x10000 && gpuVA < 0x800000000000 {
+			st.mu.Lock()
+			ls := st.getListStateLocked(this)
+			udOff := st.rootParamOffLocked(ls.csRootSig, uint32(rootIdx))
+			if udOff+1 < 64 {
+				ls.csUserData[udOff] = uint32(gpuVA)
+				ls.csUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
+			}
+			st.mu.Unlock()
+			gpu.MarkHostUAVPages(uint64(gpuVA), 262144)
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 262144)
+		}
+		return 0
+	})
+	cbListSetRootUAV := syscall.NewCallback(func(this, rootIdx, gpuVA uintptr) uintptr {
+		listSlotHits[46].Add(1)
+		if gpuVA >= 0x10000 && gpuVA < 0x800000000000 {
+			st.mu.Lock()
+			ls := st.getListStateLocked(this)
+			udOff := st.rootParamOffLocked(ls.gfxRootSig, uint32(rootIdx))
+			if udOff+1 < 64 {
+				ls.gfxUserData[udOff] = uint32(gpuVA)
+				ls.gfxUserData[udOff+1] = uint32(uint64(gpuVA) >> 32)
+			}
+			st.mu.Unlock()
+			gpu.MarkHostUAVPages(uint64(gpuVA), 262144)
+			gpu.RegisterHostGPUBufferPriority(uint64(gpuVA), 262144)
+		}
+		return 0
+	})
 	var indirectDrawOnce atomic.Bool
 	var indirectMeshOnce atomic.Bool
 	var meshDumpOnce atomic.Bool
 	var indirectSkipLogs atomic.Int32
 	cbListExecuteIndirect := syscall.NewCallback(func(this, sig, maxCount, argBuf, argOff, countBuf, countOff uintptr) uintptr {
+		if uiOnlyFast {
+			return 0
+		}
 		t0 := time.Now()
 		defer func() { st.profIndirectNs.Add(time.Since(t0).Nanoseconds()) }()
 		inIndirect.Store(true)
@@ -3029,6 +3074,8 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[42] = cbListSetRootCBV          // SetGraphicsRootConstantBufferView (Xbox #42 = PC #38)
 	cmdListSlots[43] = cbListSetComputeRootSRV   // SetComputeRootShaderResourceView (Xbox #43 = PC #39)
 	cmdListSlots[44] = cbListSetRootSRV          // SetGraphicsRootShaderResourceView (Xbox #44 = PC #40)
+	cmdListSlots[45] = cbListSetComputeRootUAV   // SetComputeRootUnorderedAccessView (Xbox #45 = PC #41)
+	cmdListSlots[46] = cbListSetRootUAV          // SetGraphicsRootUnorderedAccessView (Xbox #46 = PC #42)
 	cmdListSlots[47] = cbListSetIB               // IASetIndexBuffer (Xbox #47 = PC #43)
 	cmdListSlots[48] = cbListSetVB               // IASetVertexBuffers (Xbox #48 = PC #44)
 	cmdListSlots[50] = cbListSetRTVs             // OMSetRenderTargets (Xbox #50 = PC #46)
@@ -3047,6 +3094,9 @@ func newD3D12XDevice() uintptr {
 	cmdListSlots[139] = cbListResetX             // ResetX (2026 +2, 0x458)
 	var dispatchMeshOnce atomic.Bool
 	cbListDispatchMesh := syscall.NewCallback(func(this, x, y, z uintptr) uintptr {
+		if uiOnlyFast {
+			return 0
+		}
 		listSlotHits[129].Add(1)
 		st.drawCalls.Add(1)
 		gx, gy, gz := uint32(x), uint32(y), uint32(z)
@@ -3245,9 +3295,19 @@ func newD3D12XDevice() uintptr {
 			baseAddr = uintptr(placementAddr)
 		}
 		if baseAddr == 0 {
-			baseAddr, _, _ = k32VirtualAlloc.Call(0, bytes, 0x3000 /* COMMIT|RESERVE */, 0x04 /* PAGE_READWRITE */)
+			if heapType == 0 {
+				// Aligne le heap CBV_SRV_UAV sur 32 MiB (0x2000000) afin que ((heapBase + slot*32) >> 5) & 0xFFFFF == slot
+				// pour TOUS les accès SM 6.6 ResourceDescriptorHeap[idx] dans les shaders DXIL !
+				const align32M = uintptr(32 << 20)
+				raw, _, _ := k32VirtualAlloc.Call(0, bytes+align32M, 0x3000 /* COMMIT|RESERVE */, 0x04 /* PAGE_READWRITE */)
+				if raw != 0 {
+					baseAddr = (raw + align32M - 1) &^ (align32M - 1)
+				}
+			} else {
+				baseAddr, _, _ = k32VirtualAlloc.Call(0, bytes, 0x3000 /* COMMIT|RESERVE */, 0x04 /* PAGE_READWRITE */)
+			}
 			if baseAddr == 0 {
-				baseAddr = uintptr(st.nextHeapBase.Add(0x1000000))
+				baseAddr = uintptr(st.nextHeapBase.Add(0x2000000))
 			}
 		}
 		obj, _, _ := k32VirtualAlloc.Call(0, 0x20, 0x3000, 0x04)
@@ -4287,6 +4347,24 @@ func newD3D12XDevice() uintptr {
 		*(*uint32)(osPtr(handle + 24)) = dim
 		*(*uint32)(osPtr(handle + 28)) = swz
 	}
+	dxgiFormatElemBytes := func(fmtID uint32) uint64 {
+		switch {
+		case fmtID >= 1 && fmtID <= 4:
+			return 16
+		case fmtID >= 5 && fmtID <= 8:
+			return 12
+		case fmtID >= 9 && fmtID <= 22:
+			return 8
+		case (fmtID >= 23 && fmtID <= 47) || (fmtID >= 87 && fmtID <= 91):
+			return 4
+		case fmtID >= 48 && fmtID <= 59:
+			return 2
+		case fmtID >= 60 && fmtID <= 65:
+			return 1
+		default:
+			return 4
+		}
+	}
 	var srvCount, placedSRVCount atomic.Uint64
 	cbCreateSRV := syscall.NewCallback(func(this, res, descPtr, handle uintptr) uintptr {
 		srvCount.Add(1)
@@ -4299,14 +4377,37 @@ func newD3D12XDevice() uintptr {
 			st.mu.Unlock()
 		}
 		fmtID := d.Format
-		if descPtr >= 0x10000 {
+		viewW := d.Width
+		if descPtr >= 0x10000 && isGuestReadable(descPtr, 36) {
 			if vf := *(*uint32)(osPtr(descPtr)); vf != 0 {
 				fmtID = vf
 			}
+			vdim := *(*uint32)(osPtr(descPtr + 4))
+			if vdim == 1 { // D3D12_SRV_DIMENSION_BUFFER
+				firstElem := *(*uint64)(osPtr(descPtr + 16))
+				numElems := *(*uint32)(osPtr(descPtr + 24))
+				stride := *(*uint32)(osPtr(descPtr + 28))
+				flags := *(*uint32)(osPtr(descPtr + 32))
+				elemSz := uint64(stride)
+				if (flags & 1) != 0 { // RAW
+					elemSz = 4
+				} else if elemSz == 0 {
+					elemSz = dxgiFormatElemBytes(fmtID)
+				}
+				if firstElem > 0 && firstElem < (1<<30) && elemSz <= 4096 {
+					va += firstElem * elemSz
+				}
+				if numElems > 0 && elemSz <= 4096 {
+					vb := uint64(numElems) * elemSz
+					if vb > 0 && vb < (1<<32) {
+						viewW = vb
+					}
+				}
+			}
 		}
-		writeSRV2(handle, va, uint32(d.Width), d.Height, fmtID, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
-		if d.Dimension == 1 && va >= 0x10000 && d.Width > 0 {
-			gpu.RegisterHostGPUBuffer(va, d.Width)
+		writeSRV2(handle, va, uint32(viewW), d.Height, fmtID, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
+		if d.Dimension == 1 && va >= 0x10000 && viewW > 0 {
+			gpu.RegisterHostGPUBuffer(va, viewW)
 		}
 		return 0
 	})
@@ -4317,17 +4418,44 @@ func newD3D12XDevice() uintptr {
 			d = *(*xgResourceDesc)(osPtr(resDescPtr))
 		}
 		var va uint64
+		fmtID := d.Format
+		viewW := d.Width
 		if srvDescPtr >= 0x10000 {
 			// Sur Xbox Series (CreatePlacedShaderResourceView, slot 70 / 0x230), l'adresse GPU 64-bit
 			// est stockée dans srvDescPtr + 40 (desc[10..11]), juste après les 40 octets D3D12_SHADER_RESOURCE_VIEW_DESC.
 			va = *(*uint64)(osPtr(srvDescPtr + 40))
+			if vf := *(*uint32)(osPtr(srvDescPtr)); vf != 0 {
+				fmtID = vf
+			}
+			vdim := *(*uint32)(osPtr(srvDescPtr + 4))
+			if vdim == 1 { // D3D12_SRV_DIMENSION_BUFFER
+				firstElem := *(*uint64)(osPtr(srvDescPtr + 16))
+				numElems := *(*uint32)(osPtr(srvDescPtr + 24))
+				stride := *(*uint32)(osPtr(srvDescPtr + 28))
+				flags := *(*uint32)(osPtr(srvDescPtr + 32))
+				elemSz := uint64(stride)
+				if (flags & 1) != 0 {
+					elemSz = 4
+				} else if elemSz == 0 {
+					elemSz = dxgiFormatElemBytes(fmtID)
+				}
+				if firstElem > 0 && firstElem < (1<<30) && elemSz <= 4096 {
+					va += firstElem * elemSz
+				}
+				if numElems > 0 && elemSz <= 4096 {
+					vb := uint64(numElems) * elemSz
+					if vb > 0 && vb < (1<<32) {
+						viewW = vb
+					}
+				}
+			}
 		}
 		if gpuTrace && n <= 6 && d.Dimension == 3 {
-			slog.Info("GPU_TRACE CreatePlacedSRV(Tex2D)", "n", n, "va", fmt.Sprintf("0x%X", va), "w", d.Width, "h", d.Height, "fmt", d.Format, "layout", fmt.Sprintf("0x%X", d.Layout))
+			slog.Info("GPU_TRACE CreatePlacedSRV(Tex2D)", "n", n, "va", fmt.Sprintf("0x%X", va), "w", d.Width, "h", d.Height, "fmt", fmtID, "layout", fmt.Sprintf("0x%X", d.Layout))
 		}
-		writeSRV2(handle, va, uint32(d.Width), d.Height, d.Format, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
-		if d.Dimension == 1 && va >= 0x10000 && d.Width > 0 {
-			gpu.RegisterHostGPUBuffer(va, d.Width)
+		writeSRV2(handle, va, uint32(viewW), d.Height, fmtID, d.Dimension, (d.Layout&0xFFFF)|(uint32(d.Mips)<<16))
+		if d.Dimension == 1 && va >= 0x10000 && viewW > 0 {
+			gpu.RegisterHostGPUBuffer(va, viewW)
 		}
 		return 0
 	})
@@ -4337,6 +4465,7 @@ func newD3D12XDevice() uintptr {
 			var va uint64
 			var dim uint32 = 1
 			var w, ht uint32
+			var fmtID uint32
 			if res != 0 {
 				st.mu.Lock()
 				va = st.resGPUAddrs[res]
@@ -4345,14 +4474,40 @@ func newD3D12XDevice() uintptr {
 						dim = d.Dimension
 					}
 					w, ht = uint32(d.Width), d.Height
+					fmtID = d.Format
 				}
 				st.mu.Unlock()
 			}
-			// Si le UAV desc précise ViewDimension == TEXTURE2D (4) ou TEXTURE2DARRAY (5), forcer dim=3
-			if descPtr >= 0x10000 && isGuestReadable(descPtr, 8) {
+			// Si le UAV desc précise ViewDimension == TEXTURE2D (4) ou TEXTURE2DARRAY (5), forcer dim=3 ;
+			// si BUFFER (1), appliquer FirstElement * elemSize sur l'adresse GPU !
+			if descPtr >= 0x10000 && isGuestReadable(descPtr, 36) {
+				if vf := *(*uint32)(osPtr(descPtr)); vf != 0 {
+					fmtID = vf
+				}
 				vdim := *(*uint32)(osPtr(descPtr + 4))
 				if vdim == 4 || vdim == 5 {
 					dim = 3
+				} else if vdim == 1 { // D3D12_UAV_DIMENSION_BUFFER
+					dim = 1
+					firstElem := *(*uint64)(osPtr(descPtr + 8))
+					numElems := *(*uint32)(osPtr(descPtr + 16))
+					stride := *(*uint32)(osPtr(descPtr + 20))
+					flags := *(*uint32)(osPtr(descPtr + 32))
+					elemSz := uint64(stride)
+					if (flags & 1) != 0 { // RAW
+						elemSz = 4
+					} else if elemSz == 0 {
+						elemSz = dxgiFormatElemBytes(fmtID)
+					}
+					if firstElem > 0 && firstElem < (1<<30) && elemSz <= 4096 {
+						va += firstElem * elemSz
+					}
+					if numElems > 0 && elemSz <= 4096 {
+						vb := uint64(numElems) * elemSz
+						if vb > 0 && vb < (1<<32) {
+							w = uint32(vb)
+						}
+					}
 				}
 			}
 			*(*uint32)(osPtr(handle + 0)) = 0x55415631 // "UAV1"
@@ -4474,12 +4629,39 @@ func newD3D12XDevice() uintptr {
 				d = *(*xgResourceDesc)(osPtr(resDescPtr))
 			}
 			var va uint64
+			viewW := uint32(d.Width)
+			fmtID := d.Format
 			if uavDescPtr >= 0x10000 {
 				va = *(*uint64)(osPtr(uavDescPtr + 40))
+				if vf := *(*uint32)(osPtr(uavDescPtr)); vf != 0 {
+					fmtID = vf
+				}
+				vdim := *(*uint32)(osPtr(uavDescPtr + 4))
+				if vdim == 1 { // D3D12_UAV_DIMENSION_BUFFER
+					firstElem := *(*uint64)(osPtr(uavDescPtr + 8))
+					numElems := *(*uint32)(osPtr(uavDescPtr + 16))
+					stride := *(*uint32)(osPtr(uavDescPtr + 20))
+					flags := *(*uint32)(osPtr(uavDescPtr + 32))
+					elemSz := uint64(stride)
+					if (flags & 1) != 0 {
+						elemSz = 4
+					} else if elemSz == 0 {
+						elemSz = dxgiFormatElemBytes(fmtID)
+					}
+					if firstElem > 0 && firstElem < (1<<30) && elemSz <= 4096 {
+						va += firstElem * elemSz
+					}
+					if numElems > 0 && elemSz <= 4096 {
+						vb := uint64(numElems) * elemSz
+						if vb > 0 && vb < (1<<32) {
+							viewW = uint32(vb)
+						}
+					}
+				}
 			}
 			*(*uint32)(osPtr(handle + 0)) = 0x55415631 // "UAV1"
 			*(*uint32)(osPtr(handle + 4)) = d.Dimension
-			*(*uint32)(osPtr(handle + 8)) = uint32(d.Width)
+			*(*uint32)(osPtr(handle + 8)) = viewW
 			*(*uint32)(osPtr(handle + 12)) = d.Height
 			*(*uintptr)(osPtr(handle + 16)) = 0
 			*(*uint64)(osPtr(handle + 24)) = va

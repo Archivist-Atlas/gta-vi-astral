@@ -173,7 +173,8 @@ type HostD3D12 struct {
 	bindlessValidBase  uintptr
 	bindlessValidBytes uint64
 	bindlessScanCursor uint32
-	BindlessHashes     []uint64
+	BindlessHashes          []uint64
+	PrimaryBindlessHeapBase uint64
 	BindlessBufCache   map[bindlessBufKey]bindlessBufVal
 	bindlessLogged     bool
 	bindless3DLogged   bool
@@ -655,6 +656,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 		// Pendant le chargement initial (avant l'arrivée de l'interface Scaleform à 8+ vrais draws/trame),
 		// affiche le logo GTA VI Astral + barre de progression néon animée sur le backbuffer.
 		realDraws := 0
+		standinDoneThisFrame := false
+		var gbufMRT0VA, gbufMRT1VA, gbufMRT2VA uint64
 		for _, d := range draws {
 			if !d.IsClear && d.VertexCount > 0 {
 				realDraws++
@@ -765,8 +768,10 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				}
 			}
 
+			// Mode UI/Vidéo fluide par défaut (ignore la 3D Mesh/Compute/DXIL lourde tant que ASTRAL_3D_WORLD != "1")
+			uiOnly := os.Getenv("ASTRAL_3D_WORLD") != "1"
 			// Rejeu matériel des Compute Shaders (Dispatch) sur le GPU Windows hôte (avec heaps SM 6.6 Bindless liés !)
-			if len(dispatches) > 0 && h.ComputeRootSig != 0 && h.ComputeUAVGPU != 0 {
+			if !uiOnly && len(dispatches) > 0 && h.ComputeRootSig != 0 && h.ComputeUAVGPU != 0 {
 				if h.SRVHeap != 0 {
 					if h.SamplerHeap != 0 {
 						heaps := [2]uintptr{h.SRVHeap, h.SamplerHeap}
@@ -819,6 +824,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						}
 						ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 64)
 						copy(ud, cs.UserData[:])
+						ud[63] = uint32(h.PrimaryBindlessHeapBase)
 						_ = comCall(h.CmdList, 37, 0, uintptr(h.UploadCBGPU+cbSlot)) // SetComputeRootConstantBufferView(param=0, b0)
 					}
 					_ = comCall(h.CmdList, 25, cs.HostPSO) // SetPipelineState
@@ -855,6 +861,16 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						h.DefaultDSV.state = 0x10
 					}
 					h.clearDSV(h.DefaultDSV.dsvCPU, 0.0) // Reverse-Z clear début de trame
+				}
+				for _, de := range h.DSVCache {
+					if de != nil && de.res != 0 && de.dsvCPU != 0 {
+						if de.state != 0x10 {
+							brD := d3d12ResourceBarrier{Resource: de.res, Subresource: 0xFFFFFFFF, StateBefore: de.state, StateAfter: 0x10 /* DEPTH_WRITE */}
+							_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brD)))
+							de.state = 0x10
+						}
+						h.clearDSV(de.dsvCPU, 0.0)
+					}
 				}
 				for _, de := range h.DSVCache {
 					if de != nil && de.dsvCPU != 0 {
@@ -956,13 +972,40 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				ibOff := uint64(0)
 				bbDrawnThisFrame := false
 				rtHasDraws := make(map[uint64]bool, 32)
+				type gbufCand struct {
+					m0, m1, m2 uint64
+					cnt        int
+				}
+				gbufCounts := make(map[uint64]*gbufCand, 4)
+				for _, dd := range draws {
+					if dd.IsMesh && dd.NumTargets >= 2 && (dd.TargetW == 0 || dd.TargetW >= 1280) && dd.TargetVA != 0 && dd.ExtraTargetVAs[0] != 0 {
+						c := gbufCounts[dd.TargetVA]
+						if c == nil {
+							c = &gbufCand{m0: dd.TargetVA, m1: dd.ExtraTargetVAs[0], m2: dd.ExtraTargetVAs[1]}
+							gbufCounts[dd.TargetVA] = c
+						}
+						c.cnt++
+					}
+				}
+				bestCnt := 0
+				for _, c := range gbufCounts {
+					if c.cnt > bestCnt {
+						bestCnt = c.cnt
+						gbufMRT0VA, gbufMRT1VA, gbufMRT2VA = c.m0, c.m1, c.m2
+					}
+				}
 				csRootBound := false
 				csDispatchCount := 0
 				var lastCSPSO uintptr
+				var meshBatchOffsets map[int]uint64
 				cbAllocSlot := uint64(0)
 				const maxCBSlots = uint64(12288) // 192 MiB / 16 KiB -> 0 collision sur 10000+ draws/dispatches !
 				for idxPass, d := range draws {
+					if uiOnly && (d.IsCompute || d.IsMesh || d.IsDepthOnly || d.IsDXIL) {
+						continue
+					}
 					if d.IsCompute {
+						meshBatchOffsets = nil
 						if d.HostPSO != 0 && h.ComputeRootSig != 0 && ((d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0) || d.IndirectArgVA != 0) {
 							if !csRootBound {
 								_ = comCall(h.CmdList, 29, h.ComputeRootSig) // SetComputeRootSignature
@@ -1021,9 +1064,15 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								}
 								ud := unsafe.Slice((*uint32)(unsafe.Pointer(&dstCB[16128])), 64)
 								copy(ud, d.UserData[:])
+								ud[63] = uint32(h.PrimaryBindlessHeapBase)
 								curCSCBGPU = h.UploadCBGPU + cbSlot
 								_ = comCall(h.CmdList, 37, 0, uintptr(curCSCBGPU))
 							}
+							if h.PagePoolBuf != 0 && lastCSPSO != 0 && d.HostPSO != lastCSPSO {
+								uavBr := d3d12ResourceBarrier{Type: 2, Resource: h.PagePoolBuf}
+								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&uavBr)))
+							}
+							lastCSPSO = d.HostPSO
 							if d.IndirectArgVA != 0 && h.CmdSigDispatch != 0 && h.prepareIndirectArgsFromPagePool(d.IndirectArgVA) {
 								// prepareIndirectArgsFromPagePool a changé la ComputeRootSignature (ClampCS) :
 								// en D3D12, SetComputeRootSignature invalide TOUS les paramètres racines Compute —
@@ -1059,11 +1108,6 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								_ = comCall(h.CmdList, 14, uintptr(gx), uintptr(gy), uintptr(gz))
 							}
 							csDispatchCount++
-							if h.PagePoolBuf != 0 && d.HostPSO != lastCSPSO {
-								uavBr := d3d12ResourceBarrier{Type: 2, Resource: h.PagePoolBuf}
-								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&uavBr)))
-								lastCSPSO = d.HostPSO
-							}
 						}
 						continue
 					}
@@ -1103,6 +1147,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							}
 						}
 						csRootBound = false
+						meshBatchOffsets = h.prepareMeshIndirectBatch(draws, idxPass)
 					}
 					if d.IsDepthClear {
 						if de := h.ensureHostDSVEntry(d.TargetW, d.TargetH); de != nil && de.dsvCPU != 0 {
@@ -1128,6 +1173,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								clr := d.ClearColor
 								_ = comCall(h.CmdList, 48, rt.rtvCPU, uintptr(unsafe.Pointer(&clr[0])), 0, 0)
 								rt.initClear = true
+								rt.hasContent = false
 							}
 						}
 						continue
@@ -1204,6 +1250,11 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						de := h.ensureHostDSVEntry(dw, dh)
 						var dsvH uintptr
 						if de != nil {
+							if de.res != 0 && de.state != 0x10 {
+								brD := d3d12ResourceBarrier{Resource: de.res, Subresource: 0xFFFFFFFF, StateBefore: de.state, StateAfter: 0x10 /* DEPTH_WRITE */}
+								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brD)))
+								de.state = 0x10
+							}
 							dsvH = de.dsvCPU
 							if d.DSVGuestVA != 0 && h.DepthByVA != nil {
 								h.DepthByVA[d.DSVGuestVA] = de
@@ -1233,6 +1284,11 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						var dsvH uintptr
 						if (d.HasDSV || d.IsMesh) && h.DSVCPU != 0 && wantTargetVA != 0 {
 							if de := h.ensureHostDSVEntry(wantW, wantH); de != nil && de.dsvCPU != 0 {
+								if de.res != 0 && de.state != 0x10 {
+									brD := d3d12ResourceBarrier{Resource: de.res, Subresource: 0xFFFFFFFF, StateBefore: de.state, StateAfter: 0x10 /* DEPTH_WRITE */}
+									_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brD)))
+									de.state = 0x10
+								}
 								dsvH = de.dsvCPU
 								dsvArg = uintptr(unsafe.Pointer(&dsvH))
 								if d.DSVGuestVA != 0 && h.DepthByVA != nil {
@@ -1255,12 +1311,13 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					// 2. Liaison du SRV t0 : priorité au RenderTarget offscreen hôte si SRVGuestVA correspond !
 					if d.SRVGuestVA != 0 && d.SRVGuestVA != curTargetVA {
 						if srcRT, ok := h.RTCache[d.SRVGuestVA]; ok && srcRT != nil {
-							// Stand-in Deferred Ambient + G-Buffer 3D Lighting sur le Tonemap final (0x1020000000 / 0x1058BA0000 -> SwapChain) :
-							// éclaire la vraie géométrie 3D du G-Buffer MRT1 (0x101B590000) + MRT0 Albedo (0x101C3A0000) + Sky (0x102B510000)
-							// tout en préservant 100% du vrai HDR du jeu et l'overlay UI alpha-blended par-dessus !
-							if curTargetVA == 0 && !yuvRenderedThisFrame && h.DeferredStandinPSO != 0 &&
-								(d.SRVGuestVA == 0x1020000000 || d.SRVGuestVA == 0x1058BA0000) {
-								rtNorm := h.RTCache[0x101B590000]
+							// Stand-in Deferred Ambient + G-Buffer 3D Lighting sur le Tonemap final (détection dynamique ASLR-proof) :
+							// éclaire la vraie géométrie 3D du G-Buffer MRT1 + MRT0 Albedo + MRT2 tout en préservant 100% du vrai HDR
+							// du jeu et l'overlay UI alpha-blended par-dessus !
+							if !uiOnly && curTargetVA == 0 && d.TargetVA == presentVA && !yuvRenderedThisFrame && !standinDoneThisFrame &&
+								!d.Indexed && d.VertexCount == 3 && len(draws) >= 500 &&
+								h.DeferredStandinPSO != 0 && gbufMRT1VA != 0 && rtHasDraws[gbufMRT0VA] {
+								rtNorm := h.RTCache[gbufMRT1VA]
 								if rtNorm != nil && rtNorm.res != 0 {
 									prepSRV := func(rt *hostRTEntry) uintptr {
 										if rt == nil || rt.res == 0 {
@@ -1274,9 +1331,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 										return rt.srvGPU
 									}
 									srvHDR := prepSRV(srcRT)
-									srvAlb := prepSRV(h.RTCache[0x101C3A0000])
+									srvAlb := prepSRV(h.RTCache[gbufMRT0VA])
 									srvNorm := prepSRV(rtNorm)
-									srvSky := prepSRV(h.RTCache[0x102B510000])
+									srvSky := prepSRV(h.RTCache[gbufMRT2VA])
 									if curVPW != h.Width || curVPH != h.Height {
 										vpB := d3d12Viewport{Width: float32(h.Width), Height: float32(h.Height), MinDepth: 0, MaxDepth: 1}
 										scB := d3d12Rect{Right: int32(h.Width), Bottom: int32(h.Height)}
@@ -1291,6 +1348,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									_ = comCall(h.CmdList, 32, 4, srvNorm)
 									_ = comCall(h.CmdList, 32, 5, srvSky)
 									_ = comCall(h.CmdList, 12, 3, 1, 0, 0)
+									standinDoneThisFrame = true
 									bbDrawnThisFrame = true
 									continue
 								}
@@ -1299,14 +1357,16 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							// (ex: vidéo 4K YUV 0xB58000000 -> 0x105B7A0000 -> backbuffer, ou passe post-process sans PSO compilé),
 							// copier directement srcRT -> dstRes par CopyResource. En revanche, les vrais shaders 3D DXIL SM 6.6
 							// compilés (d.IsDXIL && d.HostPSO != 0) s'exécutent réellement sur le GPU hôte avec srcRT lié en SRV t0 !
-							if !d.Indexed && d.VertexCount == 3 && !(d.IsDXIL && d.HostPSO != 0) && (h.GammaCompositePSO == 0 || d.HostPSO != h.GammaCompositePSO) {
+							isUIOverlayOnBB := curTargetVA == 0 && (bbDrawnThisFrame || yuvRenderedThisFrame) && !d.Indexed && d.VertexCount == 3 && h.BlitHDRToHDRBlendPSO != 0
+							if !d.Indexed && d.VertexCount == 3 && (isUIOverlayOnBB || !(d.IsDXIL && d.HostPSO != 0)) && (h.GammaCompositePSO == 0 || d.HostPSO != h.GammaCompositePSO) {
 								var dstRes uintptr
 								var dstRT *hostRTEntry
 								if curTargetVA == 0 {
 									if yuvRenderedThisFrame {
-										// Pendant la vidéo 4K YUV, superpose l'overlay UI Scaleform (0x1053E30000 :
-										// logo GTA VI, crédits d'intro, sous-titres) en alpha-blend filtré.
-										if d.SRVGuestVA != 0x1053E30000 || !rtHasDraws[d.SRVGuestVA] || h.BlitHDRToHDRBlendPSO == 0 {
+										// Pendant la vidéo 4K YUV, superpose uniquement l'overlay UI Scaleform plein écran
+										// (3840x2160 : logo GTA VI, crédits d'intro, sous-titres) en alpha-blend filtré.
+										if d.SRVGuestVA == h.lastYUVTargetVA || !rtHasDraws[d.SRVGuestVA] || h.BlitHDRToHDRBlendPSO == 0 ||
+											srcRT.width < 1920 || srcRT.height < 1080 {
 											continue
 										}
 										bbDrawnThisFrame = true
@@ -1314,12 +1374,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									if bbDrawnThisFrame {
 										// Un rendu 3D a déjà été écrit dans le backbuffer sur cette trame :
 										// - si srcRT vient d'être effacé (UI transparente vide, 0 draw), ignorer pour ne pas effacer la 3D !
-										// - si srcRT contient une UI réelle et un PSO alpha-blended est présent, dessiner en alpha-blend au lieu de CopyResource opaque !
+										// - sinon, superposer en alpha-blend (BlitHDRToHDRBlendPSO) pour ne JAMAIS écraser la 3D en noir !
 										if !rtHasDraws[d.SRVGuestVA] {
 											continue
-										}
-										if d.HostPSO != 0 && d.IsDXIL {
-											goto bindSRVFully
 										}
 									}
 									dstRes = drawBBRes
@@ -1346,8 +1403,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&brDst2)))
 									if dstRT != nil {
 										dstRT.state = 0x4
-										if rtHasDraws[d.SRVGuestVA] {
+										if rtHasDraws[d.SRVGuestVA] || srcRT.hasContent {
 											rtHasDraws[curTargetVA] = true
+											dstRT.hasContent = true
 										}
 									} else {
 										bbDrawnThisFrame = true
@@ -1378,8 +1436,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									_ = comCall(h.CmdList, 32, 1, srcRT.srvGPU)
 									_ = comCall(h.CmdList, 12, 3, 1, 0, 0)
 									if dstRT != nil {
-										if rtHasDraws[d.SRVGuestVA] {
+										if rtHasDraws[d.SRVGuestVA] || srcRT.hasContent {
 											rtHasDraws[curTargetVA] = true
+											dstRT.hasContent = true
 										}
 									} else {
 										bbDrawnThisFrame = true
@@ -1387,7 +1446,6 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 									continue
 								}
 							}
-						bindSRVFully:
 							if srcRT.state != 0xC0 {
 								br := d3d12ResourceBarrier{Resource: srcRT.res, Subresource: 0xFFFFFFFF, StateBefore: srcRT.state, StateAfter: 0xC0 /* NON_PIXEL | PIXEL_SHADER_RESOURCE */}
 								_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br)))
@@ -1432,6 +1490,11 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 					if curTargetVA == 0 && yuvRenderedThisFrame && d.IsDXIL {
 						// Ne pas écraser une trame vidéo Bink2 (ex. "ROCKSTAR GAMES PRESENTS") sur le backbuffer par une passe 3D DXIL.
+						continue
+					}
+					if h.GammaCompositePSO != 0 && d.HostPSO == h.GammaCompositePSO && curTargetVA != 0 && yuvRenderedThisFrame && d.SRVGuestVA == h.lastYUVTargetVA {
+						// La vidéo Bink2 4K est déjà dessinée en BT.709 sur le backbuffer : ne pas écraser l'overlay UI 4K (0x1053E30000)
+						// par GammaCompositePSO (v=4, psSRVs=[1]) qui peindrait un dégradé UV vert/rouge par-dessus la vidéo !
 						continue
 					}
 					if h.GammaCompositePSO != 0 && d.HostPSO == h.GammaCompositePSO && !d.Indexed && d.VertexCount == 3 {
@@ -1483,6 +1546,15 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								"yMin", yMin, "yMax", yMax, "yNonZeroSample", yNonZero,
 								"tgt", fmt.Sprintf("0x%X", curTargetVA))
 						}
+						if egY := h.ensureHostTexture(d.SRVTex); egY != 0 {
+							_ = comCall(h.CmdList, 32, 1, egY)
+						}
+						if egU := h.ensureHostTexture(d.ExtraSRVs[0]); egU != 0 {
+							_ = comCall(h.CmdList, 32, 3, egU)
+						}
+						if egV := h.ensureHostTexture(d.ExtraSRVs[1]); egV != 0 {
+							_ = comCall(h.CmdList, 32, 4, egV)
+						}
 						_ = comCall(h.CmdList, 20, 4)        // TRIANGLELIST
 						_ = comCall(h.CmdList, 25, h.YUVPSO) // SetPipelineState(YUVPSO)
 						_ = comCall(h.CmdList, 12, 3, 1, 0, 0)
@@ -1533,6 +1605,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						}
 						udVS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstVS[16128])), 64)
 						copy(udVS, d.UserData[:])
+						udVS[63] = uint32(h.PrimaryBindlessHeapBase)
 						_ = comCall(h.CmdList, 38, 0, uintptr(h.UploadCBGPU+vsSlot)) // b0 (VS/MS)
 
 						if len(d.PSCBData) > 0 {
@@ -1547,6 +1620,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							copy(dstPS[:cpN], d.PSCBData[:cpN])
 							udPS := unsafe.Slice((*uint32)(unsafe.Pointer(&dstPS[16128])), 64)
 							copy(udPS, d.UserData[:])
+							udPS[63] = uint32(h.PrimaryBindlessHeapBase)
 							_ = comCall(h.CmdList, 38, 2, uintptr(h.UploadCBGPU+psSlot)) // b1 (PS)
 						} else {
 							_ = comCall(h.CmdList, 38, 2, uintptr(h.UploadCBGPU+vsSlot)) // b1 (PS = b0, 0 copie !)
@@ -1554,13 +1628,21 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					}
 					if d.IsMesh {
 						if h.CmdList6 != 0 && d.HostPSO != 0 {
-							if d.IndirectArgVA != 0 && h.CmdSigDispatchMesh != 0 && h.prepareIndirectArgsFromPagePool(d.IndirectArgVA) {
+							if offBatch, okBatch := meshBatchOffsets[idxPass]; okBatch && h.CmdSigDispatchMesh != 0 {
+								// Exécution GPU-driven ExecuteIndirect(DISPATCH_MESH) batchée (0 barrière, 0 ClampCS par draw !)
+								_ = comCall(h.CmdList, 59, h.CmdSigDispatchMesh, 1, h.IndirectScratchBuf, uintptr(offBatch), 0, 0)
+								if curTargetVA != 0 {
+									rtHasDraws[curTargetVA] = true
+								} else if !d.IsDepthOnly {
+									bbDrawnThisFrame = true
+								}
+							} else if d.IndirectArgVA != 0 && h.CmdSigDispatchMesh != 0 && h.prepareIndirectArgsFromPagePool(d.IndirectArgVA) {
 								// Exécution GPU-driven ExecuteIndirect(DISPATCH_MESH) lisant le compte réel en VRAM DEFAULT !
 								_ = comCall(h.CmdList, 25, pso) // Restaure le Mesh PSO après ClampCS
 								_ = comCall(h.CmdList, 59, h.CmdSigDispatchMesh, 1, h.IndirectScratchBuf, 0, 0, 0)
 								if curTargetVA != 0 {
 									rtHasDraws[curTargetVA] = true
-								} else {
+								} else if !d.IsDepthOnly {
 									bbDrawnThisFrame = true
 								}
 							} else if d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
@@ -1578,7 +1660,7 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 								_ = comCall(h.CmdList6, 79, uintptr(mx), uintptr(my), uintptr(mz))
 								if curTargetVA != 0 {
 									rtHasDraws[curTargetVA] = true
-								} else {
+								} else if !d.IsDepthOnly {
 									bbDrawnThisFrame = true
 								}
 							}
@@ -1708,6 +1790,9 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 							_ = comCall(h.CmdList, 13, uintptr(d.VertexCount), uintptr(d.InstanceCount), uintptr(d.StartVertex), uintptr(d.BaseVertex), uintptr(d.StartInstance))
 							if curTargetVA != 0 {
 								rtHasDraws[curTargetVA] = true
+								if crt := h.RTCache[curTargetVA]; crt != nil {
+									crt.hasContent = true
+								}
 							} else {
 								bbDrawnThisFrame = true
 							}
@@ -1717,19 +1802,35 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					_ = comCall(h.CmdList, 12, uintptr(drawCnt), uintptr(d.InstanceCount), uintptr(d.StartVertex), uintptr(d.StartInstance))
 					if curTargetVA != 0 {
 						rtHasDraws[curTargetVA] = true
+						if crt := h.RTCache[curTargetVA]; crt != nil {
+							crt.hasContent = true
+						}
 					} else {
 						bbDrawnThisFrame = true
 					}
 				}
-				if !yuvRenderedThisFrame && h.lastYUVTargetVA != 0 {
-					h.framesSinceYUV++
-					// Pendant la lecture vidéo Bink2 (<= 10 vrais draws, contre 15-35 pour les menus),
-					// si un PresentX tombe entre deux trames YUV, ne pas présenter une trame noire intermédiaire :
-					// garder la dernière image vidéo affichée à l'écran (0 clignotement).
-					if h.framesSinceYUV <= 10 && realDraws <= 10 {
-						skipHostPresent = true
+					if !yuvRenderedThisFrame && h.lastYUVTargetVA != 0 {
+						h.framesSinceYUV++
+						// Pendant la lecture vidéo Bink2 (boot <= 10 draws OU vidéo d'intro en mode UI-only sans texte Scaleform),
+						// si un PresentX tombe entre deux trames YUV, garder la dernière image vidéo affichée (0 clignotement noir).
+						uiHasText := false
+						if uiOnly {
+							for _, dd := range draws {
+								if dd.IsCompute || dd.IsClear || dd.IsDepthOnly || dd.IsMesh || dd.IsDXIL {
+									continue
+								}
+								if srt := h.RTCache[dd.TargetVA]; srt != nil && srt.width >= 3840 && srt.height >= 2160 {
+									if dd.HostPSO != h.GammaCompositePSO && (dd.Indexed || dd.VertexCount != 4) {
+										uiHasText = true
+										break
+									}
+								}
+							}
+						}
+						if (h.framesSinceYUV <= 10 && realDraws <= 10) || (uiOnly && h.framesSinceYUV <= 8 && !uiHasText) {
+							skipHostPresent = true
+						}
 					}
-				}
 				// Blit final HDR (finalRT R16G16B16A16_FLOAT) -> SwapChain BackBuffer (bb R8G8B8A8_UNORM)
 				if finalRT != nil && h.BlitHDRToBBPSO != 0 && h.ReplayRootSig != 0 {
 					if finalRT.state != 0xC0 {
@@ -1757,13 +1858,18 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 			h.pending3DIsWorld = false
 			dumpSnap := os.Getenv("ASTRAL_DUMP_FRAME") == "1"
 			snap3D := os.Getenv("ASTRAL_3D_SCREENSHOT") == "1"
+			if snap3D && yuvRenderedThisFrame && h.yuvFrameCount == 60 && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 {
+				h.pending3DSnap = true
+				h.lastSnap3D = 60000
+			}
 			if snap3D && len(draws) >= 80 && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 {
 				h.scene3DCount++
 				if !yuvRenderedThisFrame {
 					h.live3DCount++
 					if len(draws) >= 2000 {
 						h.world3DCount++
-						if h.world3DCount == 5 || h.world3DCount == 25 || h.world3DCount == 60 {
+						if h.world3DCount == 5 || h.world3DCount == 25 || h.world3DCount == 60 ||
+							(os.Getenv("ASTRAL_UI_TRACE") == "1" && (h.world3DCount%60 == 0 && h.world3DCount <= 1200)) {
 							h.pending3DSnap = true
 							h.pending3DIsWorld = true
 							h.lastSnap3D = h.world3DCount
@@ -1773,9 +1879,86 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 						h.pending3DIsLive = true
 						h.lastSnap3D = h.live3DCount
 					}
-				} else if h.scene3DCount == 15 || h.scene3DCount == 75 {
+				} else if h.scene3DCount == 15 || h.scene3DCount == 75 ||
+					(os.Getenv("ASTRAL_UI_TRACE") == "1" && (h.scene3DCount%30 == 0 && h.scene3DCount <= 1500)) {
 					h.pending3DSnap = true
 					h.lastSnap3D = h.scene3DCount
+				}
+				if os.Getenv("ASTRAL_UI_TRACE") == "1" && !h.pending3DSnap {
+					// Capture dense pendant la séquence du logo GTA VI (yuvFrame 550..630)
+					if yuvRenderedThisFrame && h.yuvFrameCount >= 550 && h.yuvFrameCount <= 635 && h.yuvFrameCount%10 == 0 {
+						h.pending3DSnap = true
+						h.pending3DIsWorld = false
+						h.pending3DIsLive = false
+						h.lastSnap3D = 70000 + h.yuvFrameCount
+					}
+					// Détecte TOUT dessin Scaleform texte/crédits/sous-titres (indexé ou != 4 sommets) sur 0x1053E30000
+					uiTextDraws := 0
+					for _, dd := range draws {
+						if dd.IsCompute || dd.IsClear || dd.IsDepthOnly || dd.IsMesh || dd.IsDXIL {
+							continue
+						}
+						if srt := h.RTCache[dd.TargetVA]; srt != nil && srt.width >= 3840 && srt.height >= 2160 {
+							if dd.HostPSO != h.GammaCompositePSO && (dd.Indexed || dd.VertexCount != 4) {
+								uiTextDraws++
+							}
+						}
+					}
+					if uiTextDraws > 0 && h.scene3DCount%10 == 0 {
+						h.pending3DSnap = true
+						h.pending3DIsWorld = false
+						h.pending3DIsLive = false
+						h.lastSnap3D = 80000 + h.scene3DCount
+					}
+				}
+				if h.pending3DSnap && os.Getenv("ASTRAL_UI_TRACE") == "1" {
+					bbStr := ""
+					bbCnt := 0
+					ui4kStr := ""
+					ui4kCnt := 0
+					for idxD, dd := range draws {
+						if dd.IsCompute || dd.IsClear || dd.IsDepthOnly || dd.IsMesh {
+							continue
+						}
+						if dd.TargetVA != 0 && dd.TargetVA != presentVA {
+							if srt := h.RTCache[dd.TargetVA]; srt != nil && srt.width >= 3840 && srt.height >= 2160 && ui4kCnt < 25 {
+								var sw, sh uint32
+								if srvRT := h.RTCache[dd.SRVGuestVA]; srvRT != nil {
+									sw, sh = srvRT.width, srvRT.height
+								} else if dd.SRVTex != nil {
+									sw, sh = dd.SRVTex.Width, dd.SRVTex.Height
+								}
+								if ui4kStr != "" {
+									ui4kStr += " | "
+								}
+								ui4kStr += fmt.Sprintf("i=%d(tgt=0x%X,v=%d,idx=%v,dxil=%v,pso=0x%X,srv=0x%X[%dx%d])",
+									idxD, dd.TargetVA, dd.VertexCount, dd.Indexed, dd.IsDXIL, dd.HostPSO, dd.SRVGuestVA, sw, sh)
+								ui4kCnt++
+							}
+							continue
+						}
+						if bbCnt < 25 {
+							var sw, sh uint32
+							var hc bool
+							if srt := h.RTCache[dd.SRVGuestVA]; srt != nil {
+								sw, sh, hc = srt.width, srt.height, srt.hasContent
+							} else if dd.SRVTex != nil {
+								sw, sh = dd.SRVTex.Width, dd.SRVTex.Height
+							}
+							if bbStr != "" {
+								bbStr += " | "
+							}
+							bbStr += fmt.Sprintf("i=%d(v=%d,idx=%v,dxil=%v,pso=0x%X,srv=0x%X[%dx%d,hc=%v])",
+								idxD, dd.VertexCount, dd.Indexed, dd.IsDXIL, dd.HostPSO, dd.SRVGuestVA, sw, sh, hc)
+							bbCnt++
+						}
+					}
+					slog.Info("ASTRAL_UI_TRACE",
+						"snap", h.lastSnap3D, "isWorld", h.pending3DIsWorld, "isLive", h.pending3DIsLive,
+						"yuv", yuvRenderedThisFrame, "yuvFrame", h.yuvFrameCount,
+						"presentVA", fmt.Sprintf("0x%X", presentVA), "lastYUV", fmt.Sprintf("0x%X", h.lastYUVTargetVA),
+						"bbDraws", bbStr,
+						"ui4kDraws", ui4kStr)
 				}
 			}
 			if (dumpSnap && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 && h.introReached) || h.pending3DSnap {
@@ -1913,6 +2096,8 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 				slog.Info("ASTRAL_WORLD_SUMMARY",
 					"draws", len(draws), "meshDraws", meshDraws, "dispatches", len(dispatches), "activeCS", activeCS,
 					"presentVA", fmt.Sprintf("0x%X", presentVA),
+					"gbuf0", fmt.Sprintf("0x%X", gbufMRT0VA), "gbuf1", fmt.Sprintf("0x%X", gbufMRT1VA), "gbuf2", fmt.Sprintf("0x%X", gbufMRT2VA),
+					"standin", standinDoneThisFrame,
 					"firstMeshTgt", fmt.Sprintf("0x%X", firstMeshTgt),
 					"firstMeshUD", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
 						firstMeshUD[0], firstMeshUD[1], firstMeshUD[2], firstMeshUD[3],
@@ -1921,6 +2106,183 @@ func (h *HostD3D12) PresentClear(syncInterval uint32, clearColor [4]float32, pre
 					"meshRootInMap", meshRootInMap, "meshRootMapped", meshRootMapped, "meshRootFail", meshRootFail,
 					"meshRootRead", mrRead, "meshRootHex", fmt.Sprintf("%X", mrProbe[:8]),
 					"ptPages", h.PageNextView, "ptPending", len(h.PageBufs), "ptUnmapped", len(h.PageUnmapped), "ptBlks", h.PageNextBlk-1)
+				// Diagnostic GPU-side des IndirectArgVA (Mesh + Compute) lus directement dans PagePoolBuf VRAM DEFAULT !
+				meshIndTotal, meshIndMapped, meshDirNZ := 0, 0, 0
+				csIndTotal, csIndMapped := 0, 0
+				type indSample struct {
+					va      uint64
+					tgt     uint64
+					poolOff uint64
+					cpuX    uint32
+					cpuY    uint32
+					cpuZ    uint32
+				}
+				var indSamples []indSample
+				var csIndSamples []indSample
+				seenInd := make(map[uint64]bool)
+				seenCSInd := make(map[uint64]bool)
+				csLogCount := 0
+				for idxD, d := range draws {
+					if d.IsCompute && d.HostPSO != 0 {
+						if csLogCount < 12 {
+							slog.Info("ASTRAL_CS_STAGE", "i", idxD, "pso", fmt.Sprintf("0x%X", d.HostPSO),
+								"g", fmt.Sprintf("%d,%d,%d", d.MeshX, d.MeshY, d.MeshZ),
+								"indVA", fmt.Sprintf("0x%X", d.IndirectArgVA),
+								"ud", fmt.Sprintf("%08X %08X %08X %08X %08X %08X %08X %08X",
+									d.UserData[0], d.UserData[1], d.UserData[2], d.UserData[3],
+									d.UserData[4], d.UserData[5], d.UserData[6], d.UserData[7]))
+							csLogCount++
+						}
+						if d.IndirectArgVA != 0 {
+							csIndTotal++
+							if e := h.PageBufs[d.IndirectArgVA>>16]; e != nil && e.mapped {
+								csIndMapped++
+								if !seenCSInd[d.IndirectArgVA] && len(csIndSamples) < 16 {
+									seenCSInd[d.IndirectArgVA] = true
+									csIndSamples = append(csIndSamples, indSample{
+										va:      d.IndirectArgVA,
+										poolOff: e.poolOff + (d.IndirectArgVA & (pageTablePageSize - 1)),
+										cpuX:    d.MeshX, cpuY: d.MeshY, cpuZ: d.MeshZ,
+									})
+								}
+							}
+						}
+					}
+					if d.IsMesh && d.HostPSO != 0 {
+						if d.IndirectArgVA != 0 {
+							meshIndTotal++
+							if e := h.PageBufs[d.IndirectArgVA>>16]; e != nil && e.mapped {
+								meshIndMapped++
+								if !seenInd[d.IndirectArgVA] && len(indSamples) < 256 {
+									seenInd[d.IndirectArgVA] = true
+									indSamples = append(indSamples, indSample{
+										va:      d.IndirectArgVA,
+										tgt:     d.TargetVA,
+										poolOff: e.poolOff + (d.IndirectArgVA & (pageTablePageSize - 1)),
+										cpuX:    d.MeshX, cpuY: d.MeshY, cpuZ: d.MeshZ,
+									})
+								}
+							}
+						} else if d.MeshX > 0 && d.MeshY > 0 && d.MeshZ > 0 {
+							meshDirNZ++
+						}
+					}
+				}
+				var gpuSampleStr, csSampleStr string
+				meshIndNZCount := 0
+				csIndNZCount := 0
+				allSamples := append(indSamples, csIndSamples...)
+				if len(allSamples) > 0 && h.PagePoolBuf != 0 && h.ReadbackBuf != 0 && h.ReadbackPtr != 0 {
+					_ = comCall(h.CmdAlloc, 8)
+					_ = comCall(h.CmdList, 10, h.CmdAlloc, 0)
+					br1 := d3d12ResourceBarrier{Resource: h.PagePoolBuf, Subresource: 0xFFFFFFFF, StateBefore: h.PagePoolState, StateAfter: 0x800 /* COPY_SOURCE */}
+					_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br1)))
+					for i, s := range allSamples {
+						_ = comCall(h.CmdList, 15, h.ReadbackBuf, uintptr(i*16), h.PagePoolBuf, uintptr(s.poolOff), 12)
+					}
+					br2 := d3d12ResourceBarrier{Resource: h.PagePoolBuf, Subresource: 0xFFFFFFFF, StateBefore: 0x800, StateAfter: h.PagePoolState}
+					_ = comCall(h.CmdList, 26, 1, uintptr(unsafe.Pointer(&br2)))
+					_ = comCall(h.CmdList, 9)
+					clArr := [1]uintptr{h.CmdList}
+					_ = comCall(h.Queue, 10, 1, uintptr(unsafe.Pointer(&clArr[0])))
+					h.waitGPU()
+					rbU32 := unsafe.Slice((*uint32)(*(*unsafe.Pointer)(unsafe.Pointer(&h.ReadbackPtr))), len(allSamples)*4)
+					nzShown := 0
+					for i, s := range indSamples {
+						gx, gy, gz := rbU32[i*4+0], rbU32[i*4+1], rbU32[i*4+2]
+						if gx > 0 {
+							meshIndNZCount++
+							if nzShown < 10 {
+								gpuSampleStr += fmt.Sprintf("[va=0x%X tgt=0x%X gpu=(%d,%d,%d)] ", s.va, s.tgt, gx, gy, gz)
+								nzShown++
+							}
+						} else if i < 4 {
+							gpuSampleStr += fmt.Sprintf("[va=0x%X tgt=0x%X gpu=(%d,%d,%d)] ", s.va, s.tgt, gx, gy, gz)
+						}
+					}
+					for j, s := range csIndSamples {
+						i := len(indSamples) + j
+						gx, gy, gz := rbU32[i*4+0], rbU32[i*4+1], rbU32[i*4+2]
+						if gx > 0 {
+							csIndNZCount++
+						}
+						if j < 10 {
+							csSampleStr += fmt.Sprintf("[va=0x%X gpu=(%d,%d,%d)] ", s.va, gx, gy, gz)
+						}
+					}
+				}
+				slog.Info("ASTRAL_INDIRECT_GPU_DIAG",
+					"meshIndTotal", meshIndTotal, "meshIndMapped", meshIndMapped, "meshIndChecked", len(indSamples), "meshIndNZ", meshIndNZCount,
+					"meshDirNZ", meshDirNZ, "csIndTotal", csIndTotal, "csIndMapped", csIndMapped, "csIndNZ", csIndNZCount,
+					"meshSamples", gpuSampleStr, "csSamples", csSampleStr)
+				// Trace les Compute Shaders dont un descripteur ou RootUAV pointe dans la région 1 MiB de indSamples[0].va (ex: 0xD49401C20)
+				if len(indSamples) > 0 {
+					targetRegion := indSamples[0].va &^ 0xFFFFF
+					hitCS := 0
+					for idxD, d := range draws {
+						if !d.IsCompute || d.HostPSO == 0 || hitCS >= 12 {
+							continue
+						}
+						matchedSlot := -1
+						var matchedVA uint64
+						// 1. Check RootUAV/RootSRV 64-bit VAs in UserData
+						for ui := 0; ui+1 < 16; ui += 2 {
+							va := uint64(d.UserData[ui]) | (uint64(d.UserData[ui+1]) << 32)
+							if (va &^ 0xFFFFF) == targetRegion {
+								matchedSlot = -100 - ui
+								matchedVA = va
+								break
+							}
+						}
+						// 2. Check descriptor tables in UserData[0,2,4,6]
+						if matchedSlot == -1 {
+							for ui := 0; ui < 8 && matchedSlot == -1; ui += 2 {
+								if d.UserData[ui+1] != 0 || d.UserData[ui] < 32 {
+									continue
+								}
+								baseSlot := d.UserData[ui] >> 5
+								if baseSlot >= BindlessMaxSlots {
+									continue
+								}
+								for s := uint32(0); s < 64; s++ {
+									gva := GuestDescVAForHostSlot(baseSlot + s)
+									if gva == 0 {
+										break
+									}
+									var raw [32]byte
+									if safeReadGuestPage(gva, raw[:]) < 32 {
+										break
+									}
+									w := unsafe.Slice((*uint32)(unsafe.Pointer(&raw[0])), 8)
+									var dva uint64
+									switch w[0] {
+									case 0x55415631: // UAV1
+										dva = uint64(w[6]) | (uint64(w[7]) << 32)
+									case 0x53525632: // SRV2
+										dva = uint64(w[2]) | (uint64(w[3]) << 32)
+									case 0x43425631: // CBV1
+										dva = uint64(w[2]) | (uint64(w[3]) << 32)
+									}
+									if (dva &^ 0xFFFFF) == targetRegion {
+										matchedSlot = int(s)
+										matchedVA = dva
+										break
+									}
+								}
+							}
+						}
+						if matchedSlot != -1 {
+							slog.Info("ASTRAL_CULL_CS_HIT", "i", idxD, "pso", fmt.Sprintf("0x%X", d.HostPSO),
+								"g", fmt.Sprintf("%d,%d,%d", d.MeshX, d.MeshY, d.MeshZ),
+								"indVA", fmt.Sprintf("0x%X", d.IndirectArgVA),
+								"slot", matchedSlot, "dva", fmt.Sprintf("0x%X", matchedVA))
+							hitCS++
+						}
+					}
+					if hitCS == 0 {
+						slog.Info("ASTRAL_CULL_CS_HIT", "noneForRegion", fmt.Sprintf("0x%X", targetRegion))
+					}
+				}
 				start := len(draws) - 12
 				if start < 0 {
 					start = 0
@@ -2167,10 +2529,11 @@ func (h *HostD3D12) dumpDebugMessages() {
 	defer comCall(iq, 2) // Release
 	// ID3D12InfoQueue : ClearStoredMessages=4, GetMessage=5, GetNumStoredMessages=8
 	n := uint64(comCall(iq, 8))
+	start := uint64(0)
 	if n > 12 {
-		n = 12
+		start = n - 12
 	}
-	for i := uint64(0); i < n; i++ {
+	for i := start; i < n; i++ {
 		var sz uintptr
 		_ = comCall(iq, 5, uintptr(i), 0, uintptr(unsafe.Pointer(&sz)))
 		if sz == 0 || sz > 16384 {

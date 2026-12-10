@@ -278,7 +278,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		bufOff := m.Bin(b, dxil.BinSub, vaLo, entry[1])
 		isMapped := m.Bin(b, dxil.BinAnd,
 			m.Cmp(b, dxil.PredUGEI, entry[0], m.I32(930000)),
-			m.Cmp(b, dxil.PredULTI, entry[0], m.I32(946384)))
+			m.Cmp(b, dxil.PredULTI, entry[0], m.I32(949968)))
 		var bufH dxil.V
 		if stg == dxil.StageCS {
 			// En Compute (StageCS), PagePoolBuf est en D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
@@ -327,7 +327,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		// srvSlot ∈ [930000, 946384) -> uavSlot = srvSlot + 20000 (950000..966383), sinon DefaultNullUAVSlot (990000)
 		inRange := m.Bin(b, dxil.BinAnd,
 			m.Cmp(b, dxil.PredUGEI, entry[0], m.I32(930000)),
-			m.Cmp(b, dxil.PredULTI, entry[0], m.I32(946384)))
+			m.Cmp(b, dxil.PredULTI, entry[0], m.I32(949968)))
 		uavSlot := m.Select(b, inRange, m.Bin(b, dxil.BinAdd, entry[0], m.I32(20000)), m.I32(990000))
 		bufH := sh.CreateHandleFromHeap(b, uavSlot, false, true, 11|0x1000, 0)
 		sh.RawBufferStoreI32(b, bufH, bufOff, v0, v1, v2, v3, mask)
@@ -351,7 +351,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		bufOff := m.Bin(b, dxil.BinSub, vaLo, entry[1])
 		inRange := m.Bin(b, dxil.BinAnd,
 			m.Cmp(b, dxil.PredUGEI, entry[0], m.I32(930000)),
-			m.Cmp(b, dxil.PredULTI, entry[0], m.I32(946384)))
+			m.Cmp(b, dxil.PredULTI, entry[0], m.I32(949968)))
 		uavSlot := m.Select(b, inRange, m.Bin(b, dxil.BinAdd, entry[0], m.I32(20000)), m.I32(990000))
 		bufH := sh.CreateHandleFromHeap(b, uavSlot, false, true, 11|0x1000, 0)
 		switch gfxOp {
@@ -866,11 +866,24 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		case 0x25: // v_add_nc_u32
 			res = m.Bin(b, dxil.BinAdd, aI, bI)
 		case 0x28: // v_add_co_ci_u32 (add avec retenue vcc pour pointeurs 64-bit VGPR)
-			res = m.Bin(b, dxil.BinAdd, m.Bin(b, dxil.BinAdd, aI, bI), m.Select(b, vcc, oneI32, zeroI32))
-		case 0x26, 0x29: // v_sub_nc_u32 / v_sub_co_ci_u32
+			cIn := m.Select(b, vcc, oneI32, zeroI32)
+			t := m.Bin(b, dxil.BinAdd, aI, bI)
+			res = m.Bin(b, dxil.BinAdd, t, cIn)
+			vcc = m.Bin(b, dxil.BinOr, m.Cmp(b, dxil.PredULTI, t, aI), m.Cmp(b, dxil.PredULTI, res, t))
+		case 0x26: // v_sub_nc_u32
 			res = m.Bin(b, dxil.BinSub, aI, bI)
-		case 0x27, 0x2A: // v_subrev_nc_u32 / v_subrev_co_ci_u32
+		case 0x29: // v_sub_co_ci_u32
+			cIn := m.Select(b, vcc, oneI32, zeroI32)
+			t := m.Bin(b, dxil.BinSub, aI, bI)
+			res = m.Bin(b, dxil.BinSub, t, cIn)
+			vcc = m.Bin(b, dxil.BinOr, m.Cmp(b, dxil.PredULTI, aI, bI), m.Cmp(b, dxil.PredULTI, t, cIn))
+		case 0x27: // v_subrev_nc_u32
 			res = m.Bin(b, dxil.BinSub, bI, aI)
+		case 0x2A: // v_subrev_co_ci_u32
+			cIn := m.Select(b, vcc, oneI32, zeroI32)
+			t := m.Bin(b, dxil.BinSub, bI, aI)
+			res = m.Bin(b, dxil.BinSub, t, cIn)
+			vcc = m.Bin(b, dxil.BinOr, m.Cmp(b, dxil.PredULTI, bI, aI), m.Cmp(b, dxil.PredULTI, t, cIn))
 		case 0x1F, 0x2B: // v_mac_f32 / v_fmac_f32
 			res, isFloat = sh.FMA(b, aF, bF, asF32(vReg[vdst])), true
 		case 0x32: // v_add_f16 (approximé en f32)
@@ -1075,14 +1088,42 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					execStaticTrue = false
 				} else if sdst < 106 {
 					sReg[sdst] = aI
+					if ssrc0 < 106 {
+						sDescValid[sdst] = sDescValid[ssrc0]
+						sDescSlot[sdst] = sDescSlot[ssrc0]
+					} else {
+						sDescValid[sdst] = false
+					}
 					if op == 0x04 && sdst+1 < 106 {
-						sReg[sdst+1] = aI
+						if ssrc0+1 < 106 {
+							sReg[sdst+1] = sReg[ssrc0+1]
+							sDescValid[sdst+1] = sDescValid[ssrc0+1]
+							sDescSlot[sdst+1] = sDescSlot[ssrc0+1]
+						} else if ssrc0 >= 193 && ssrc0 <= 208 {
+							sReg[sdst+1] = allOnes
+							sDescValid[sdst+1] = false
+						} else if ssrc0 >= 128 && ssrc0 <= 192 {
+							sReg[sdst+1] = zeroI32
+							sDescValid[sdst+1] = false
+						} else {
+							sReg[sdst+1] = aI
+							sDescValid[sdst+1] = false
+						}
 					}
 				}
 				ok = true
 			case 0x05, 0x06: // s_cmov_b32 / s_cmov_b64
 				if sdst < 106 {
 					sReg[sdst] = m.Select(b, scc, aI, sReg[sdst])
+					if op == 0x06 && sdst+1 < 106 {
+						hiSrc := zeroI32
+						if ssrc0+1 < 106 {
+							hiSrc = sReg[ssrc0+1]
+						} else if ssrc0 >= 193 && ssrc0 <= 208 {
+							hiSrc = allOnes
+						}
+						sReg[sdst+1] = m.Select(b, scc, hiSrc, sReg[sdst+1])
+					}
 				}
 				ok = true
 			case 0x07, 0x08: // s_not_b32 / s_not_b64
@@ -1122,9 +1163,15 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					scc = m.Cmp(b, dxil.PredNE, sReg[sdst], zeroI32)
 				}
 				ok = true
-			case 0x13: // s_ff1_i32_b32 -> FirstBitLo (op=32)
+			case 0x13, 0x14: // s_ff1_i32_b32 / s_ff1_i32_b64 -> FirstBitLo (op=32)
 				if sdst < 106 {
-					sReg[sdst] = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 32, aI)
+					srcV := aI
+					if stg == dxil.StageCS && ssrc0 == 126 {
+						srcV = sh.WaveActiveBallot(b, execMask)
+					} else if stg == dxil.StageCS && ssrc0 == 106 {
+						srcV = sh.WaveActiveBallot(b, vcc)
+					}
+					sReg[sdst] = sh.Op(b, "unaryBits.i32", dxil.AttrReadNone, sh.T.I32, 32, srcV)
 				}
 				ok = true
 			case 0x15: // s_flbit_i32_b32 -> FirstBitHi (op=33)
@@ -1237,10 +1284,26 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			bI := readSrcI32((ins.Word0>>8)&0xFF, ins.Literal)
 			var res dxil.V
 			switch op {
-			case 0x00, 0x02: // s_add_u32 / s_add_i32
+			case 0x00: // s_add_u32 (met SCC = retenue non signée pour s_addc_u32 !)
 				res, ok = m.Bin(b, dxil.BinAdd, aI, bI), true
-			case 0x01, 0x03: // s_sub_u32 / s_sub_i32
+				scc = m.Cmp(b, dxil.PredULTI, res, aI)
+			case 0x02: // s_add_i32
+				res, ok = m.Bin(b, dxil.BinAdd, aI, bI), true
+			case 0x01: // s_sub_u32 (met SCC = emprunt non signé pour s_subb_u32 !)
 				res, ok = m.Bin(b, dxil.BinSub, aI, bI), true
+				scc = m.Cmp(b, dxil.PredULTI, aI, bI)
+			case 0x03: // s_sub_i32
+				res, ok = m.Bin(b, dxil.BinSub, aI, bI), true
+			case 0x04: // s_addc_u32 (add 64-bit partie haute avec retenue SCC)
+				cIn := m.Select(b, scc, oneI32, zeroI32)
+				t := m.Bin(b, dxil.BinAdd, aI, bI)
+				res, ok = m.Bin(b, dxil.BinAdd, t, cIn), true
+				scc = m.Bin(b, dxil.BinOr, m.Cmp(b, dxil.PredULTI, t, aI), m.Cmp(b, dxil.PredULTI, res, t))
+			case 0x05: // s_subb_u32 (sub 64-bit partie haute avec emprunt SCC)
+				cIn := m.Select(b, scc, oneI32, zeroI32)
+				t := m.Bin(b, dxil.BinSub, aI, bI)
+				res, ok = m.Bin(b, dxil.BinSub, t, cIn), true
+				scc = m.Bin(b, dxil.BinOr, m.Cmp(b, dxil.PredULTI, aI, bI), m.Cmp(b, dxil.PredULTI, t, cIn))
 			case 0x06: // s_min_i32
 				res, ok = m.Select(b, m.Cmp(b, dxil.PredSLT, aI, bI), aI, bI), true
 			case 0x07: // s_min_u32
@@ -1249,8 +1312,26 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				res, ok = m.Select(b, m.Cmp(b, dxil.PredSGT, aI, bI), aI, bI), true
 			case 0x09: // s_max_u32
 				res, ok = m.Select(b, m.Cmp(b, dxil.PredUGTI, aI, bI), aI, bI), true
-			case 0x0A, 0x0B: // s_cselect_b32 / b64
+			case 0x0A: // s_cselect_b32
 				res, ok = m.Select(b, scc, aI, bI), true
+			case 0x0B: // s_cselect_b64
+				res, ok = m.Select(b, scc, aI, bI), true
+				if sdst+1 < 106 {
+					s0 := ins.Word0 & 0xFF
+					s1 := (ins.Word0 >> 8) & 0xFF
+					hiA, hiB := zeroI32, zeroI32
+					if s0+1 < 106 {
+						hiA = sReg[s0+1]
+					} else if s0 >= 193 && s0 <= 208 {
+						hiA = allOnes
+					}
+					if s1+1 < 106 {
+						hiB = sReg[s1+1]
+					} else if s1 >= 193 && s1 <= 208 {
+						hiB = allOnes
+					}
+					sReg[sdst+1] = m.Select(b, scc, hiA, hiB)
+				}
 			case 0x0E, 0x0F: // s_and_b32 / b64
 				res, ok = m.Bin(b, dxil.BinAnd, aI, bI), true
 			case 0x10, 0x11: // s_or_b32 / b64
@@ -1459,10 +1540,10 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				ok = emitVOP2(op, vdst, aI, vReg[vsrc1], asF32(aI), asF32(vReg[vsrc1]), false)
 			} else {
 				switch op {
-				case 0x23, 0x2C: // v_madmk_f32 / v_fmamk_f32 (GFX10)
+				case 0x20, 0x23, 0x2C: // v_madmk_f32 / v_fmamk_f32 (GFX10)
 					writeV(vdst, asI32(sh.FMA(b, readSrcF32(src0, ins.Literal), asF32(m.I32(ins.Literal)), asF32(vReg[vsrc1]))))
 					ok = true
-				case 0x24, 0x2D: // v_madak_f32 / v_fmaak_f32 (GFX10)
+				case 0x21, 0x24, 0x2D: // v_madak_f32 / v_fmaak_f32 (GFX10)
 					writeV(vdst, asI32(sh.FMA(b, readSrcF32(src0, ins.Literal), asF32(vReg[vsrc1]), asF32(m.I32(ins.Literal)))))
 					ok = true
 				case 0x2F: // v_cvt_pkrtz_f16_f32 (GFX10 — pack 2x f32 -> 2x f16 pour EXP compr=1 de TOUS les Pixel Shaders!)
@@ -1569,6 +1650,19 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			case op == 0x347: // v_add_lshl_u32 (GFX10) : (a + b) << (c & 31)
 				writeV(vdst, m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAdd, aI, bI), m.Bin(b, dxil.BinAnd, cI, m.I32(31))))
 				ok = true
+			case op == 0x377 || op == 0x378: // v_permlane16_b32 / v_permlanex16_b32 (Wave32 cross-lane permute / WavePrefixSum !)
+				lane := sh.WaveGetLaneIndex(b)
+				rowBase := m.Bin(b, dxil.BinAnd, lane, m.I32(16))
+				if op == 0x378 {
+					rowBase = m.Bin(b, dxil.BinXor, rowBase, m.I32(16))
+				}
+				local := m.Bin(b, dxil.BinAnd, lane, m.I32(15))
+				selWord := m.Select(b, m.Cmp(b, dxil.PredULTI, local, m.I32(8)), bI, cI)
+				shAmt := m.Bin(b, dxil.BinShl, m.Bin(b, dxil.BinAnd, local, m.I32(7)), m.I32(2))
+				idx := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, selWord, shAmt), m.I32(15))
+				srcLane := m.Bin(b, dxil.BinOr, rowBase, idx)
+				writeV(vdst, sh.WaveReadLaneAt(b, aI, srcLane))
+				ok = true
 			case op == 0x370: // v_lshl_or_b32 (GFX10) : (a << (b & 31)) | c
 				writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinShl, aI, m.Bin(b, dxil.BinAnd, bI, m.I32(31))), cI))
 				ok = true
@@ -1577,6 +1671,15 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				ok = true
 			case op == 0x372: // v_or3_b32 (GFX10) : a | b | c
 				writeV(vdst, m.Bin(b, dxil.BinOr, m.Bin(b, dxil.BinOr, aI, bI), cI))
+				ok = true
+			case op == 0x158: // v_med3_f32
+				minAB := sh.BinaryF32(b, 36, aF, bF)
+				maxAB := sh.BinaryF32(b, 35, aF, bF)
+				res := sh.BinaryF32(b, 35, minAB, sh.BinaryF32(b, 36, maxAB, cF))
+				if clamp {
+					res = sh.UnaryF32(b, 7, res)
+				}
+				writeV(vdst, asI32(res))
 				ok = true
 			case op == 0x169: // v_mul_lo_u32
 				writeV(vdst, m.Bin(b, dxil.BinMul, aI, bI))
@@ -1969,7 +2072,15 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 					if soff < 106 {
 						heapOff = m.Bin(b, dxil.BinAdd, heapOff, sReg[soff])
 					}
-					rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, heapOff, m.I32(5)), m.I32(0xFFFFF))
+					// Soustrait l'adresse de base du heap bindless placé (ud[63] = CB offset 16380) si l'adresse
+					// pointe dans le heap principal (0..524287), sinon conserve l'offset relatif des tables dynamiques (524288..929999).
+					heapBaseLo := readCB(16380)
+					heapRel := m.Bin(b, dxil.BinSub, heapOff, heapBaseLo)
+					inPrimary := m.Bin(b, dxil.BinAnd,
+						m.Cmp(b, dxil.PredNE, heapBaseLo, zeroI32),
+						m.Cmp(b, dxil.PredULTI, heapRel, m.I32(524288*32)))
+					effOff := m.Select(b, inPrimary, heapRel, heapOff)
+					rawSlot := m.Bin(b, dxil.BinAnd, m.Bin(b, dxil.BinLShr, effOff, m.I32(5)), m.I32(0xFFFFF))
 					savedDescSlot = m.Select(b, m.Cmp(b, dxil.PredULTI, rawSlot, m.I32(930000)), rawSlot, m.I32(970000))
 					hasSavedDesc = true
 				}
@@ -2016,6 +2127,125 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 				if hasSavedDesc {
 					sDescValid[sdata] = true
 					sDescSlot[sdata] = savedDescSlot
+				}
+				ok = true
+			} else if (op >= 0x10 && op <= 0x12) || (op >= 0x18 && op <= 0x1A) {
+				// s_store_dword* (0x10..0x12) et s_buffer_store_dword* (0x18..0x1A) -> PagePoolBuf VRAM DEFAULT
+				storeWords := uint32(1)
+				switch op {
+				case 0x11, 0x19:
+					storeWords = 2
+				case 0x12, 0x1A:
+					storeWords = 4
+				}
+				isBufStore := op >= 0x18
+				var vaLo, vaHi dxil.V
+				if isBufStore && sbase < 106 && sDescValid[sbase] {
+					slotIdx := calcBindlessSlot(sbase)
+					uavLo, uavHi, _ := loadBindlessUAVVA(slotIdx)
+					vaLo, vaHi = addVA(uavLo, uavHi, m.I32(off))
+					if soff < 106 {
+						vaLo, vaHi = addVA(vaLo, vaHi, sReg[soff])
+					}
+				} else if sbase+1 < 106 {
+					hiRaw := sReg[sbase+1]
+					if isBufStore {
+						hiRaw = m.Bin(b, dxil.BinAnd, hiRaw, m.I32(0xFFFF))
+					}
+					vaLo, vaHi = addVA(sReg[sbase], hiRaw, m.I32(off))
+					if soff < 106 {
+						vaLo, vaHi = addVA(vaLo, vaHi, sReg[soff])
+					}
+				} else {
+					vaLo, vaHi = zeroI32, zeroI32
+				}
+				v0, v1, v2, v3 := zeroI32, zeroI32, zeroI32, zeroI32
+				if sdata < 106 {
+					v0 = sReg[sdata]
+				}
+				if storeWords >= 2 && sdata+1 < 106 {
+					v1 = sReg[sdata+1]
+				}
+				if storeWords >= 4 && sdata+2 < 106 {
+					v2 = sReg[sdata+2]
+				}
+				if storeWords >= 4 && sdata+3 < 106 {
+					v3 = sReg[sdata+3]
+				}
+				storeToGuestVA(vaLo, vaHi, v0, v1, v2, v3, uint8((1<<storeWords)-1))
+				ok = true
+			} else if (op >= 0x40 && op <= 0x4B) || (op >= 0x80 && op <= 0x8B) {
+				// s_buffer_atomic_* (0x40..0x4B) et s_atomic_* (0x80..0x8B) : atomique scalaire 1×/Wave !
+				isBufAtomic := op < 0x80
+				subOp := op & 0x0F
+				var vaLo, vaHi dxil.V
+				if isBufAtomic && sbase < 106 && sDescValid[sbase] {
+					slotIdx := calcBindlessSlot(sbase)
+					uavLo, uavHi, _ := loadBindlessUAVVA(slotIdx)
+					vaLo, vaHi = addVA(uavLo, uavHi, m.I32(off))
+					if soff < 106 {
+						vaLo, vaHi = addVA(vaLo, vaHi, sReg[soff])
+					}
+				} else if sbase+1 < 106 {
+					hiRaw := sReg[sbase+1]
+					if isBufAtomic {
+						hiRaw = m.Bin(b, dxil.BinAnd, hiRaw, m.I32(0xFFFF))
+					}
+					vaLo, vaHi = addVA(sReg[sbase], hiRaw, m.I32(off))
+					if soff < 106 {
+						vaLo, vaHi = addVA(vaLo, vaHi, sReg[soff])
+					}
+				} else {
+					vaLo, vaHi = zeroI32, zeroI32
+				}
+				// Seule la lane 0 applique l'effet (sans branchement pour add/sub/or/xor/and/inc) ; WaveReadLaneAt(old, 0) diffuse l'ancien résultat.
+				lane0 := m.Cmp(b, dxil.PredEQ, sh.WaveGetLaneIndex(b), zeroI32)
+				sVal := zeroI32
+				sCmp := zeroI32
+				if sdata < 106 {
+					sVal = sReg[sdata]
+				}
+				if sdata+1 < 106 {
+					sCmp = sReg[sdata+1]
+				}
+				gfxAtomicOp := uint32(0x32) // add par défaut
+				effVal := sVal
+				switch subOp {
+				case 0x00: // swap
+					gfxAtomicOp = 0x30
+				case 0x01: // cmpswap
+					gfxAtomicOp = 0x31
+				case 0x02: // add
+					gfxAtomicOp = 0x32
+					effVal = m.Select(b, lane0, sVal, zeroI32)
+				case 0x03: // sub
+					gfxAtomicOp = 0x33
+					effVal = m.Select(b, lane0, sVal, zeroI32)
+				case 0x04: // smin
+					gfxAtomicOp = 0x35
+				case 0x05: // umin
+					gfxAtomicOp = 0x36
+				case 0x06: // smax
+					gfxAtomicOp = 0x37
+				case 0x07: // umax
+					gfxAtomicOp = 0x38
+				case 0x08: // and
+					gfxAtomicOp = 0x39
+					effVal = m.Select(b, lane0, sVal, allOnes)
+				case 0x09: // or
+					gfxAtomicOp = 0x3A
+					effVal = m.Select(b, lane0, sVal, zeroI32)
+				case 0x0A: // xor
+					gfxAtomicOp = 0x3B
+					effVal = m.Select(b, lane0, sVal, zeroI32)
+				case 0x0B: // inc
+					gfxAtomicOp = 0x32
+					effVal = m.Select(b, lane0, oneI32, zeroI32)
+				}
+				old := atomicGuestVA(vaLo, vaHi, effVal, sCmp, gfxAtomicOp)
+				if (ins.Word0>>16)&1 != 0 && sdata < 106 { // glc = return old value
+					sReg[sdata] = sh.WaveReadLaneAt(b, old, zeroI32)
+					sDescValid[sdata] = false
 				}
 				ok = true
 			}
@@ -2643,6 +2873,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 			var st dxilRegState
 			copy(st.s[:], sReg)
 			copy(st.descSlot[:], sDescSlot[:])
+			copy(st.descValid[:], sDescValid[:])
 			copy(st.v[:], vReg)
 			st.scc, st.vcc, st.exec = scc, vcc, execMask
 			st.loopIter = loopIter
@@ -2654,6 +2885,7 @@ func EmitDXIL(c *Container, prog NativeProgram) (*EmittedDXIL, error) {
 		loadState := func(st dxilRegState) {
 			copy(sReg, st.s[:])
 			copy(sDescSlot[:], st.descSlot[:])
+			copy(sDescValid[:], st.descValid[:])
 			copy(vReg, st.v[:])
 			scc, vcc, execMask = st.scc, st.vcc, st.exec
 			loopIter = st.loopIter

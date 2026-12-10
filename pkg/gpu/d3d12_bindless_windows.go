@@ -5,6 +5,7 @@ package gpu
 import (
 	"fmt"
 	"log/slog"
+	"os"
 	"sync"
 	"time"
 	"unsafe"
@@ -46,7 +47,37 @@ var (
 	bindlessPendingSet    = make(map[uint32]struct{}, 4096)
 	bindlessNextDynSlot   uint32 = 524288 // Slots 0..524287 = miroir direct 1:1 des textures matériaux/UI ; 524288..929999 = tables dynamiques
 	bindlessPendingTables []bindlessTableReq
+	uavPagesMu            sync.RWMutex
+	uavWrittenPages       = make(map[uint64]bool, 4096)
 )
+
+// MarkHostUAVPages enregistre les pages 64 KiB réellement ciblées par un UAV (Compute/RootUAV)
+// afin que seuls les buffers écrits sur GPU soient lus depuis PagePoolBuf via SRV2.
+func MarkHostUAVPages(va, size uint64) {
+	if va < 0x10000 || va >= 0x10000000000 {
+		return
+	}
+	if size == 0 {
+		size = 65536
+	}
+	if size > (4 << 20) {
+		size = 4 << 20
+	}
+	startP := va >> 16
+	endP := (va + size - 1) >> 16
+	uavPagesMu.Lock()
+	for p := startP; p <= endP; p++ {
+		uavWrittenPages[p] = true
+	}
+	uavPagesMu.Unlock()
+}
+
+func isHostUAVPage(va uint64) bool {
+	uavPagesMu.RLock()
+	ok := uavWrittenPages[va>>16]
+	uavPagesMu.RUnlock()
+	return ok
+}
 
 // GuestDescVAForHostSlot retourne l'adresse invitée d'un descripteur à partir de son slot hôte (pour diagnostic).
 func GuestDescVAForHostSlot(slot uint32) uint64 {
@@ -188,6 +219,9 @@ func (h *HostD3D12) initBindlessMirror() {
 }
 
 func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint32, isReadable func(uintptr, uint64) bool) {
+	if os.Getenv("ASTRAL_3D_WORLD") != "1" {
+		return
+	}
 	if h.Device == 0 || h.SRVHeap == 0 || h.SRVCPUStart == 0 || h.SRVStride == 0 || h.BindlessBuf == 0 || h.BindlessBufPtr == 0 {
 		return
 	}
@@ -199,6 +233,9 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 	}
 	if isReadable == nil || !isReadable(guestHeapBase, 32) {
 		return
+	}
+	if guestHeapBase >= 0x10000 {
+		h.PrimaryBindlessHeapBase = uint64(guestHeapBase)
 	}
 
 	// Vérification unique de lisibilité du heap (évite des centaines de VirtualQuery par trame)
@@ -332,10 +369,17 @@ func (h *HostD3D12) syncBindlessHeapLocked(guestHeapBase uintptr, numDescs uint3
 		if res == 0 {
 			return false
 		}
+		compMap := uint32(0x1688) // D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING (RGBA)
+		switch fmtID {
+		case 54, 56, 61: // R16_FLOAT / R16_UNORM / R8_UNORM (atlas glyphes Scaleform 1 canal -> RRRR)
+			compMap = 0x1000
+		case 49: // R8G8_UNORM -> RRRG
+			compMap = 0x1200
+		}
 		srv := d3d12SRVDesc{
 			Format:                  fmtID,
-			ViewDimension:           4,      // TEXTURE2D
-			Shader4ComponentMapping: 0x1688, // DEFAULT
+			ViewDimension:           4, // TEXTURE2D
+			Shader4ComponentMapping: compMap,
 			MipLevels:               1,
 		}
 		cpuH := h.SRVCPUStart + uintptr(slot)*h.SRVStride
@@ -458,6 +502,11 @@ type d3d12Tex2DUAVDesc struct {
 				if sz == 0 {
 					sz = 4096
 				}
+				if va >= 0x10000 && isHostUAVPage(va) {
+					setBindlessUAVVA(slot, va)
+				} else {
+					setBindlessUAVVA(slot, 0)
+				}
 				if writeRawBufferSRV(slot, va, sz) {
 					h.BindlessHashes[slot] = hash
 					mirroredBuf++
@@ -512,16 +561,27 @@ type d3d12Tex2DUAVDesc struct {
 					break
 				}
 			}
-			if dim == 1 && va >= 0x10000 && writeRawBufferSRV(slot, va, 65536) {
-				// Enregistre l'adresse virtuelle 64-bit dans la table latérale BindlessUAVVABuf (slot 979001)
+			if dim == 1 && va >= 0x10000 {
+				// Enregistre TOUJOURS l'adresse virtuelle 64-bit dans la table latérale BindlessUAVVABuf (slot 990001)
 				// et mappe les pages en priorité dans PagePoolBuf VRAM DEFAULT afin que les Compute Shaders
-				// écrivent/atomiquent réellement en VRAM et que ExecuteIndirect + Mesh Shaders lisent les résultats !
+				// écrivent/atomiquent réellement en VRAM même si le miroir upload 512 MiB est plein !
 				setBindlessUAVVA(slot, va)
-				RegisterHostGPUBufferPriority(va, 262144)
-				h.BindlessHashes[slot] = hash
-				mirroredBuf++
-				dirtyCount++
-			} else if writeRawUAV(slot) {
+				regSz := uint64(w[2])
+				if regSz < 65536 {
+					regSz = 262144
+				} else if regSz > (1 << 20) {
+					regSz = 1 << 20
+				}
+				MarkHostUAVPages(va, regSz)
+				RegisterHostGPUBufferPriority(va, regSz)
+				if writeRawBufferSRV(slot, va, 65536) {
+					h.BindlessHashes[slot] = hash
+					mirroredBuf++
+					dirtyCount++
+					break
+				}
+			}
+			if writeRawUAV(slot) {
 				if va == 0 {
 					h.BindlessHashes[slot] = hash
 				} else {
@@ -635,8 +695,15 @@ type d3d12Tex2DUAVDesc struct {
 	if len(deferredTex) > 0 && time.Since(tStart) < 35*time.Millisecond {
 		_ = comCall(h.CmdAlloc, 8)
 		_ = comCall(h.CmdList, 10, h.CmdAlloc, 0)
+		var texTmp []byte
 		for _, dt := range deferredTex {
-			pix := unsafe.Slice((*byte)(*(*unsafe.Pointer)(unsafe.Pointer(&dt.va))), dt.sz)
+			if uint64(cap(texTmp)) < dt.sz {
+				texTmp = make([]byte, dt.sz)
+			}
+			pix := texTmp[:dt.sz]
+			if safeReadGuestPage(dt.va, pix) < dt.sz {
+				continue
+			}
 			_ = h.ensureHostTexture(&HostTextureUpload{
 				GuestVA:   dt.va,
 				Width:     dt.w,

@@ -30,9 +30,10 @@ type dxilDirtyRegs struct {
 }
 
 type dxilRegState struct {
-	s        [106]dxil.V
-	descSlot [106]dxil.V
-	v        [256]dxil.V
+	s         [106]dxil.V
+	descSlot  [106]dxil.V
+	descValid [106]bool
+	v         [256]dxil.V
 	scc      dxil.V
 	vcc      dxil.V
 	exec     dxil.V
@@ -429,6 +430,7 @@ func overlayPhis(base dxilRegState, bp *dxilBlockPhis) dxilRegState {
 	}
 	for idx, phi := range bp.descSlot {
 		st.descSlot[idx] = phi
+		st.descValid[idx] = true
 	}
 	for idx, phi := range bp.v {
 		st.v[idx] = phi
