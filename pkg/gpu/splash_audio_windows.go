@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
-	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -67,7 +66,7 @@ var (
 )
 
 func init() {
-	loadingAudioEnabled.Store(true)
+	loadingAudioEnabled.Store(false)
 }
 
 // IsLoadingAudioEnabled indique si la musique de chargement est actuellement activée.
@@ -218,53 +217,15 @@ func startWaveOutLoop() {
 	})
 }
 
-// StartLoadingAudio initialise et lance (si enabled=true) la musique de chargement en boucle.
-// onToggle est appelé à chaque bascule utilisateur pour persister le choix dans astral.toml.
+// StartLoadingAudio est désactivé (le chargement du splashscreen est désormais instantané).
 func StartLoadingAudio(enabled bool, onToggle func(bool)) {
-	if os.Getenv("ASTRAL_MUTE") == "1" {
-		loadingAudioEnabled.Store(false)
-		return
-	}
-	loadingAudioMu.Lock()
-	loadingAudioOnToggle = onToggle
-	loadingAudioMu.Unlock()
-
-	loadingAudioEnabled.Store(enabled)
-	if loadingAudioStopped.Load() || introReachedAtomic.Load() {
-		return
-	}
-	startWaveOutLoop()
+	loadingAudioEnabled.Store(false)
+	loadingAudioStopped.Store(true)
 }
 
-// ToggleLoadingAudio active ou coupe le son de chargement, mémorise le choix et rafraîchit le splash.
+// ToggleLoadingAudio est désactivé (plus de musique MP3 sur le splashscreen).
 func ToggleLoadingAudio() bool {
-	if introReachedAtomic.Load() {
-		return loadingAudioEnabled.Load()
-	}
-	next := !loadingAudioEnabled.Load()
-	loadingAudioEnabled.Store(next)
-	startWaveOutLoop()
-	if hwo := loadingWaveOut.Load(); hwo != 0 {
-		if next {
-			_, _, _ = procWaveOutRestart.Call(hwo)
-		} else {
-			_, _, _ = procWaveOutPause.Call(hwo)
-		}
-	}
-
-	loadingAudioMu.Lock()
-	cb := loadingAudioOnToggle
-	loadingAudioMu.Unlock()
-	if cb != nil {
-		go cb(next)
-	}
-	hostMu.Lock()
-	h := hostInstance
-	hostMu.Unlock()
-	if h != nil && !introReachedAtomic.Load() {
-		go func() { h.Present(0) }()
-	}
-	return next
+	return false
 }
 
 // StopLoadingAudio arrête définitivement et libère la musique de chargement.

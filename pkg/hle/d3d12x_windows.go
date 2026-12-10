@@ -4460,6 +4460,9 @@ func newD3D12XDevice() uintptr {
 		return 0
 	})
 	cbCreateUAV := syscall.NewCallback(func(this, res, counter, descPtr, handle uintptr) uintptr {
+		if uiOnlyFast {
+			return 0
+		}
 		slog.Debug("D3D12DeviceX!CreateUAV", "res", fmt.Sprintf("0x%X", res), "handle", fmt.Sprintf("0x%X", handle))
 		if handle >= 0x10000 {
 			var va uint64
@@ -4622,6 +4625,9 @@ func newD3D12XDevice() uintptr {
 
 	var placedUAVCount atomic.Uint64
 	cbCreatePlacedUAV := syscall.NewCallback(func(this, resDescPtr, uavDescPtr, handle uintptr) uintptr {
+		if uiOnlyFast {
+			return 0
+		}
 		n := placedUAVCount.Add(1)
 		if handle >= 0x10000 {
 			var d xgResourceDesc

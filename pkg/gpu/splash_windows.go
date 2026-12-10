@@ -244,9 +244,8 @@ func (h *HostD3D12) renderSplashRGBA() []byte {
 
 	drawSynthwaveProgressBar(h.splashBuf, w, ht, h.splashPct, h.splashFrame)
 
-	// Boutons synthwave en haut à droite : Plein écran (F11) et Audio (M)
+	// Bouton synthwave en haut à droite : Plein écran (F11)
 	drawFullscreenButton(h.splashBuf, w, ht, IsWindowFullscreen())
-	drawAudioButton(h.splashBuf, w, ht, IsLoadingAudioEnabled())
 
 	return h.splashBuf
 }
